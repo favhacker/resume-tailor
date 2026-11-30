@@ -138,6 +138,16 @@ td:first-child { min-width: 7.5rem; }
   overflow-wrap: anywhere;
 }
 
+/* ---- profile details */
+h3 { font-size: .9rem; margin: 1.1rem 0 .4rem; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.panel > h3:first-child { margin-top: 0; }
+.h2-note { font-size: .8rem; font-weight: 400; color: var(--muted); margin-left: .6rem; }
+.details .panel { margin-top: .6rem; }
+.details .facts { margin-top: 0; }
+.job-head { margin-bottom: .15rem; }
+.job p.muted { margin: 0 0 .4rem; }
+.bullets { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .92rem; }
+
 /* ---- background-change notices */
 .toasts {
   position: fixed; right: 1rem; bottom: 1rem; z-index: 10;

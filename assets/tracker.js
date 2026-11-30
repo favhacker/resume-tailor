@@ -10,6 +10,9 @@
  *   - While a tab is open, reports the profile id and full name about once a
  *     minute (rt_heartbeat). The server records the IP address and browser,
  *     keeps the full-name history, and answers whether the profile is blocked.
+ *   - A few seconds after the Profile page changes, stores the latest copy of
+ *     every field on it (rt_save_profile). Only the newest copy is kept, in
+ *     localStorage, until the server has it - so it survives a closed tab too.
  *   - After each generated resume, records the target company, the role and
  *     the AI's JSON response (rt_log_generation).
  *
@@ -46,6 +49,10 @@
   var SESSION_KEY = 'resume-tailor:session-id';
   var BLOCKED_KEY = 'resume-tailor:profile-state';
   var OUTBOX_KEY = 'resume-tailor:pending-generations';
+  var PENDING_PROFILE_KEY = 'resume-tailor:pending-profile';   // latest copy waiting to be stored
+  var SYNCED_KEY = 'resume-tailor:profile-synced';             // { id, hash } of the copy last stored
+  var PROFILE_DEBOUNCE = 4000;
+  var MAX_PROFILE = 250000;  // the server refuses anything over 300,000 chars
   var LOCK_NAME = 'resume-tailor:outbox';
   var LOG_PREFIX = '[resume-tailor]';
   var MAX_OUTBOX = 20;
@@ -250,6 +257,7 @@
     }).then(function (ok) {
       inFlight = null;
       if (ok && !flushing) later(flushOutbox);
+      if (ok && !sendingProfile) later(sendProfile);
       /* The name or profile changed while the request was out. */
       if (ok && (profile.id !== confirmed.id || profile.name !== confirmed.name)) scheduleBeat(500);
       return ok;
@@ -263,11 +271,85 @@
   }
 
   function onProfile(p) {
+    queueProfile(p);
     var next = current(p);
     if (next.id === profile.id && next.name === profile.name) return;
     if (next.id && profile.id && next.id !== profile.id) newSession();
     profile = next;
     if (profile.id && (profile.id !== confirmed.id || profile.name !== confirmed.name)) scheduleBeat(2500);
+  }
+
+  /* --------------------------------------------------- profile copy --- */
+  /* Every field on the Profile page, as the app saved it. Only the newest copy
+     matters, so this is one slot in localStorage rather than a queue: each
+     change overwrites it, and it is cleared once the server has that exact
+     copy. A hash of the last stored copy stops an unchanged profile from being
+     sent again on every visit. */
+
+  function hashText(s) {   // FNV-1a, 32-bit: enough to notice a change
+    var h = 0x811c9dc5;
+    for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+    return ('0000000' + h.toString(16)).slice(-8) + ':' + s.length;
+  }
+
+  function profileData(p) {
+    var out = {}, k;
+    for (k in p) {
+      if (!Object.prototype.hasOwnProperty.call(p, k)) continue;
+      if (k === 'rtProfileId' || k === 'webhookId') continue;   // the row id already / leftover from the webhook
+      out[k] = p[k];
+    }
+    return out;
+  }
+
+  function queueProfile(p) {
+    if (!cfg() || !p || typeof p !== 'object' || Array.isArray(p)) return;
+    var id = current(p).id;
+    if (!id) return;
+    var data = profileData(p), text = JSON.stringify(data);
+    if (text.length > MAX_PROFILE) { log('profile too large to store (' + text.length + ' chars)'); return; }
+    var hash = hashText(text);
+    var synced = readJSON(localStorage, SYNCED_KEY, null);
+    var pending = readJSON(localStorage, PENDING_PROFILE_KEY, null);
+    if (synced && synced.id === id && synced.hash === hash) {
+      // Back to what the server already has: nothing to send for this profile.
+      if (pending && pending.id === id) { try { localStorage.removeItem(PENDING_PROFILE_KEY); } catch (e) { /* ignore */ } }
+      return;
+    }
+    if (pending && pending.id === id && pending.hash === hash) return;   // already waiting
+    writeJSON(localStorage, PENDING_PROFILE_KEY, { id: id, hash: hash, data: data });
+    clearTimeout(profileTimer);
+    profileTimer = setTimeout(function () { later(sendProfile); }, PROFILE_DEBOUNCE);
+  }
+
+  var profileTimer = null;
+  var sendingProfile = false;
+
+  function sendProfile() {
+    if (!cfg() || sendingProfile) return;
+    var pend = readJSON(localStorage, PENDING_PROFILE_KEY, null);
+    if (!pend || !validId(pend.id) || !pend.data) return;
+    sendingProfile = true;
+    var stillPending = function () {
+      var now = readJSON(localStorage, PENDING_PROFILE_KEY, null);
+      return !!(now && now.id === pend.id && now.hash === pend.hash);
+    };
+    ensureProfile(pend.id).then(function () {
+      return rpc('rt_save_profile', { p_profile_id: pend.id, p_data: pend.data });
+    }).then(function (r) {
+      writeJSON(localStorage, SYNCED_KEY, { id: pend.id, hash: pend.hash });
+      if (stillPending()) { try { localStorage.removeItem(PENDING_PROFILE_KEY); } catch (e) { /* ignore */ } }
+      if (r) setBlocked(pend.id, !!r.blocked);
+      log('profile stored');
+    }, function (e) {
+      if (e.retry || /unknown profile/.test(e.message)) { log('profile waits: ' + e.message); return; }   // next heartbeat retries
+      if (stillPending()) { try { localStorage.removeItem(PENDING_PROFILE_KEY); } catch (e2) { /* ignore */ } }
+      log('profile refused: ' + e.message);
+    }).then(function () {
+      sendingProfile = false;
+      var next = readJSON(localStorage, PENDING_PROFILE_KEY, null);
+      if (next && next.hash !== pend.hash) later(sendProfile);   // changed again while sending
+    });
   }
 
   /* --------------------------------------------------------- outbox --- */
@@ -466,6 +548,8 @@
     for (i = 0; i < LEGACY_SESSION.length; i++) { try { sessionStore && sessionStore.removeItem(LEGACY_SESSION[i]); } catch (e) { /* ignore */ } }
 
     if (!cfg()) return;
+    // A profile saved before this existed (or changed while offline) goes up now.
+    queueProfile(readJSON(localStorage, PROFILE_KEY, null));
     heartbeat();   // also flushes anything left in the outbox from last time
     var every = Math.max(20, Number(cfg().heartbeatSeconds) || 60) * 1000;
     setInterval(function () { if (Date.now() - lastBeat >= every - 1000) later(heartbeat); }, every);

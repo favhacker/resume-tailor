@@ -378,15 +378,15 @@
       var onlyBlocked = h('input', { type: 'checkbox', id: 'only-blocked', checked: profileFilter.blocked });
       var t = null;
       var load = function () {
-        var q = 'profiles?select=id,full_name,first_seen,last_seen,blocked,generations(count)&order=last_seen.desc&limit=200';
+        var q = 'profiles?select=id,full_name,email:data->>email,first_seen,last_seen,blocked,generations(count)&order=last_seen.desc&limit=200';
         if (profileFilter.q) q += '&full_name=ilike.' + encodeURIComponent('*' + profileFilter.q + '*');
         if (profileFilter.blocked) q += '&blocked=is.true';
         get(q).then(guard(function (rows) {
           rows = visible(rows, 'id');
           if (profileFilter.blocked) rows = rows.filter(function (r) { return r.blocked; });
-          fill(body, table(['Name', 'Status', 'Resumes', 'First seen', 'Last seen'], rows.map(function (r) {
+          fill(body, table(['Name', 'Email', 'Status', 'Resumes', 'First seen', 'Last seen'], rows.map(function (r) {
             var n = r.generations && r.generations[0] ? r.generations[0].count : 0;
-            return [link('#/p/' + r.id, nameOf(r.full_name)), status(r.blocked), String(n), when(r.first_seen),
+            return [link('#/p/' + r.id, nameOf(r.full_name)), r.email || '', status(r.blocked), String(n), when(r.first_seen),
               h('span', null, when(r.last_seen), isActive(r.last_seen) ? badge('Active', 'live') : null)];
           }), profileFilter.q || profileFilter.blocked ? 'No profiles match.' : 'No profiles yet.'));
         }), guard(function (e) { fill(body, errorBox(e)); }));
@@ -483,6 +483,8 @@
         fill(slot, h('section', null,
           link('#/profiles', '← Profiles'),
           top,
+          h('h2', null, 'Profile details', base.data_updated_at ? h('span', { class: 'h2-note', text: 'saved ' + fmtTime(base.data_updated_at) }) : null),
+          profileDetails(base),
           h('h2', { text: 'Name history' }),
           table(['Full name', 'First used'], names.map(function (n) { return [n.full_name, fmtTime(n.seen_at)]; }), 'No name recorded.'),
           h('h2', { text: 'Sessions' }),
@@ -515,6 +517,61 @@
         loadLinked(base, sessions, linkedSlot, guard);
       }), guard(function (e) { fill(slot, errorBox(e)); }));
     });
+  }
+
+  /* Every field from the visitor's Profile page, as last saved. Plain text
+     only: links are shown, not made clickable, since they come from visitors. */
+  function profileDetails(p) {
+    var d = p.data;
+    if (!d || typeof d !== 'object') {
+      return h('p', { class: 'empty', text: 'No profile details stored yet. They are sent the next time this profile is used.' });
+    }
+    var text = function (v) { return v == null ? '' : String(v).trim(); };
+    var list = function (v) { return Array.isArray(v) ? v.filter(function (x) { return x && typeof x === 'object'; }) : []; };
+    var facts = function (pairs) {
+      var kids = [];
+      pairs.forEach(function (pr) { if (text(pr[1])) kids.push(h('dt', { text: pr[0] }), h('dd', { text: text(pr[1]) })); });
+      return kids.length ? h('dl', { class: 'facts' }, kids) : null;
+    };
+    var known = { fullName: 1, email: 1, phone: 1, location: 1, linkedIn: 1, gitHub: 1, website: 1, roleBasedJobTitle: 1, seniority: 1, jobTitle: 1, workExperiences: 1, educations: 1, certifications: 1 };
+    var other = Object.keys(d).filter(function (k) { return !known[k] && d[k] !== '' && d[k] != null; });
+
+    var work = list(d.workExperiences).filter(function (w) { return text(w.company) || text(w.jobTitle) || text(w.bulletPoints); });
+    var edu = list(d.educations).filter(function (e) { return text(e.institution) || text(e.degreeMajor); });
+    var certs = list(d.certifications).filter(function (c) { return text(c.institution) || text(c.certification); });
+
+    var json = JSON.stringify(d, null, 2);
+    return h('div', { class: 'details' },
+      h('div', { class: 'panel' },
+        h('h3', { text: 'Personal information' }),
+        facts([['Full name', d.fullName], ['Email', d.email], ['Phone', d.phone], ['Location', d.location]]) || h('p', { class: 'muted', text: 'Not filled in.' }),
+        h('h3', { text: 'Online presence' }),
+        facts([['LinkedIn', d.linkedIn], ['GitHub', d.gitHub], ['Website', d.website]]) || h('p', { class: 'muted', text: 'Not filled in.' }),
+        h('h3', { text: 'Job titles' }),
+        facts([['Mode', d.roleBasedJobTitle ? 'Role-based (titles entered per job)' : 'From seniority level'], ['Seniority', d.seniority], ['Job title', d.jobTitle]]),
+        other.length ? [h('h3', { text: 'Other fields' }), facts(other.map(function (k) { return [k, typeof d[k] === 'object' ? JSON.stringify(d[k]) : d[k]]; }))] : null),
+      h('h3', { text: 'Work experience (' + work.length + ')' }),
+      work.length ? work.map(function (w) {
+        return h('div', { class: 'panel job' },
+          h('div', { class: 'job-head' },
+            h('strong', { text: text(w.company) || '(no company)' }),
+            text(w.jobTitle) ? h('span', { text: ' · ' + text(w.jobTitle) }) : null),
+          text(w.period) || text(w.location) ? h('p', { class: 'muted', text: [text(w.period), text(w.location)].filter(Boolean).join(' · ') }) : null,
+          text(w.bulletPoints) ? h('div', { class: 'bullets', text: text(w.bulletPoints) }) : null);
+      }) : h('p', { class: 'empty', text: 'None entered.' }),
+      h('h3', { text: 'Education (' + edu.length + ')' }),
+      table(['Institution', 'Degree / major', 'Period'], edu.map(function (e) { return [text(e.institution), text(e.degreeMajor), text(e.period)]; }), 'None entered.'),
+      h('h3', { text: 'Certifications (' + certs.length + ')' }),
+      table(['Institution', 'Certification', 'Date'], certs.map(function (c) { return [text(c.institution), text(c.certification), text(c.date)]; }), 'None entered.'),
+      h('div', { class: 'tools' },
+        h('button', {
+          type: 'button', class: 'ghost', text: 'Download profile JSON',
+          onclick: function () {
+            var a = h('a', { href: URL.createObjectURL(new Blob([json], { type: 'application/json' })), download: 'profile-' + safeFile(d.fullName || p.full_name, 'profile') + '.json' });
+            document.body.appendChild(a); a.click(); a.remove();
+            setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+          }
+        })));
   }
 
   /* Block or unblock in the background. The screen shows the new state at
