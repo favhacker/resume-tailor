@@ -1,7 +1,8 @@
 /* Resume Tailor - profile access rules (blacklist)
  *
  * Decides which tabs a profile may open, based on the name typed into
- * Profile > Full Name. The check re-runs every time the profile is saved
+ * Profile > Full Name. (Profiles blocked from the admin console lose the same
+ * tabs; that answer comes from the server, see tracker.js.) The check re-runs every time the profile is saved
  * (which is on every keystroke, debounced by the app's autosave), so a
  * blocked name takes effect immediately - no reload needed.
  *
@@ -71,19 +72,6 @@ window.RT_ACCESS_CONFIG = {
     allowEmpty: false,
     extraChars: ''
   },
-
-  /* Make Profile > Integrations > Webhook a precondition for generating. With
-     this on, `blockedTabs` stays hidden until the profile points at an endpoint
-     that webhook.config.js still lists - so a profile that sends no events
-     cannot produce a resume. Selecting "None", or keeping an id that has since
-     been removed from webhook.config.js, both count as unset.
-
-     The Profile tab marks the dropdown required while this is on.
-
-     Safety valve: if webhook.config.js offers no usable endpoint at all, no
-     profile could ever satisfy this, so the rule is ignored (with a console
-     warning) rather than locking everyone out. */
-  requireWebhook: true,
 
   /* Default matching rule, applied to every entry in `blocklist` that does not
      override it:
@@ -188,8 +176,8 @@ window.RT_ACCESS_CONFIG = {
      fallback for a reason with no entry in `messages`. */
   messages: {
     blocklist: 'This profile does not have access to the Preview tab.',
-    name: 'Enter a real full name under Profile to unlock the Preview tab.',
-    webhook: 'Choose a webhook under Profile > Integrations to unlock the Preview tab.'
+    admin: 'This profile does not have access to the Preview tab.',
+    name: 'Enter a real full name under Profile to unlock the Preview tab.'
   },
   message: 'This profile does not have access to the Preview tab.'
 };

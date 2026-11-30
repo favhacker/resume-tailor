@@ -1,10 +1,9 @@
 /* Bakes the runtime guards into the app bundle for Resume Tailor.
  *
- * webhook.js and access.js used to be their own <script> tags. That made them
- * trivial to defeat: block one request in devtools or an ad blocker and the
- * guard never loaded. Blocking access.js removed the blocklist; blocking
- * webhook.js emptied the endpoint list, which switched off the requireWebhook
- * rule by way of its own safety valve.
+ * tracker.js and access.js would be trivial to defeat as their own <script>
+ * tags: block one request in devtools or an ad blocker and it never loads.
+ * Blocking access.js would remove the blocklist; blocking tracker.js would stop
+ * the activity records and the admin-console block.
  *
  * So the four files are concatenated into the top of the bundle instead, inside
  * a marked region, and index.html stops referencing them. There is now one
@@ -13,7 +12,8 @@
  * than opening up - see RTblockedNow() in the bundle.
  *
  * The files under assets/ remain the editable source of truth. Edit the
- * blocklist in assets/access.config.js as before, then run:
+ * blocklist in assets/access.config.js or the tracking settings in
+ * assets/tracker.config.js, then run:
  *
  *     node embed-access.mjs
  *     node stamp-cache-version.mjs
@@ -35,8 +35,8 @@ const START = '/*RT_ACCESS_EMBED_START*/';
 const END = '/*RT_ACCESS_EMBED_END*/';
 
 // Load order matters: each config before the script that reads it, and
-// webhook.js before access.js, which asks it for the endpoint list.
-const SOURCES = ['webhook.config.js', 'webhook.js', 'access.config.js', 'access.js'];
+// tracker.js before access.js, which asks it whether a profile is blocked.
+const SOURCES = ['tracker.config.js', 'tracker.js', 'access.config.js', 'access.js'];
 
 const bundles = readdirSync(assets).filter((f) => /^index-[\w-]+\.js$/.test(f));
 if (bundles.length !== 1) {

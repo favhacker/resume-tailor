@@ -1,7 +1,9 @@
 # Resume Tailor
 
-A browser-based resume tailoring tool. Everything runs client-side — no server, no
-build step, no data leaves the page.
+A browser-based resume tailoring tool. The app runs client-side with no build
+step. Activity is recorded in Supabase: each profile's full name (and its name
+history), each open session's IP address and browser, and each generated
+resume's company, role and JSON. See "Tracking and the admin console" below.
 
 ## Live site
 
@@ -29,18 +31,20 @@ Then open <http://localhost:8080/>.
 | ------------------------- | ------------------------------------------------------ |
 | `index.html`              | App entry point                                        |
 | `assets/`                 | Compiled JS/CSS bundles                                |
-| `assets/access.config.js` | Who may generate resumes (hashed blocklist, webhook rule) |
-| `assets/webhook.config.js`| Where profile/resume events are sent                   |
+| `assets/access.config.js` | Who may generate resumes (hashed blocklist, name rule)  |
+| `assets/tracker.config.js`| Supabase tracking settings (encrypted url + key)        |
+| `assets/tracker.js`       | Sends sessions and generations to Supabase              |
+| `console-*/`              | Unlisted admin console (sign-in required)               |
 | `fonts/`                  | TTF files embedded into generated PDFs                  |
 | `.nojekyll`               | Stops GitHub Pages from running Jekyll on the site      |
 | `embed-access.mjs`        | Bakes the two configs + their runtimes into the bundle   |
 | `hash-name.mjs`           | Turns a name into a blocklist entry                     |
-| `encrypt-webhook.mjs`     | Turns a webhook url into an `encryptedUrl` config value |
-| `stamp-cache-version.mjs` | Refreshes the `?v=` cache markers in `index.html`       |
+| `encrypt-value.mjs`       | Encrypts a url or key for `tracker.config.js`          |
+| `stamp-cache-version.mjs` | Refreshes the `?v=` cache markers in both index.html files |
 
 ## Changing who can generate resumes
 
-`assets/access.config.js` and `assets/webhook.config.js` are the editable
+`assets/access.config.js` and `assets/tracker.config.js` are the editable
 sources, but they are **not served on their own** — they are compiled into the
 app bundle so that blocking a request cannot switch the guard off. Editing them
 through GitHub's web UI alone changes nothing on the live site.
@@ -59,3 +63,35 @@ The guard fails closed: if the embedded block is ever stripped out, the gated
 tabs stay hidden instead of opening up. It is a UI guard on the visitor's own
 machine, though — it raises the cost of tampering, it is not a security
 boundary.
+
+## Tracking and the admin console
+
+`assets/tracker.js` gives every profile a permanent id (stored in the profile,
+so it survives renames and export/import) and calls two Supabase functions:
+
+- `rt_heartbeat` when a tab opens and about once a minute while it stays open.
+  The server records the IP address and browser, keeps the full-name history,
+  and answers whether the profile is blocked.
+- `rt_log_generation` after each generated resume: company, role and the AI's
+  JSON response.
+
+The visitor's key cannot read any table. Everything else is behind the admin
+console in the `console-*` folder: active sessions, each profile's name history,
+IP addresses and resumes (with JSON download), and per-profile block / unblock.
+Only the one admin account configured inside Supabase can sign in to it; the
+unlisted address is not what protects it.
+
+The database itself is created by `supabase/setup.sql`, pasted into the
+Supabase SQL Editor. That file names the admin account, so it is kept out of
+git (see `.gitignore`).
+
+The Supabase url and publishable key are stored encrypted in
+`assets/tracker.config.js`. To change one:
+
+```sh
+node encrypt-value.mjs "<url or key>"   # paste the output into tracker.config.js
+node embed-access.mjs
+node stamp-cache-version.mjs
+```
+
+Never put a `service_role` / secret key in the site, encrypted or not.

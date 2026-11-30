@@ -63,13 +63,12 @@ if (names.length === 0) {
 }
 
 // Run the two browser scripts in a sandbox that looks enough like a window.
-// webhook.js is not loaded here, so access.js sees no endpoints and complains
-// that requireWebhook is unsatisfiable. That is true of this sandbox and not of
-// the page, and hashing does not care either way, so drop just that one.
+// tracker.js is not loaded here, so admin-console blocks are not seen; only the
+// name rules are checked, which is all hashing needs.
 const sandbox = {
   console: {
     log() {},
-    warn: (...a) => { if (!String(a.join(' ')).includes('requireWebhook')) console.warn(...a); }
+    warn: (...a) => console.warn(...a)
   }
 };
 sandbox.window = sandbox;

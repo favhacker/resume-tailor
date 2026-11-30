@@ -1,8 +1,8 @@
 /* Resume Tailor - profile access guard
  *
  * Embedded into the top of the app bundle by embed-access.mjs, together with
- * webhook.js and both config files - it is not served as its own <script> any
- * more, because a blocked request used to disable it. Edit this file, then run
+ * tracker.js and both config files - it is not served as its own <script>,
+ * because a blocked request would disable it. Edit this file, then run
  * `node embed-access.mjs && node stamp-cache-version.mjs`.
  *
  * Reads the rules in access.config.js and answers one question: given the
@@ -10,9 +10,9 @@
  *
  * Three things can hide a tab:
  *   blocklist - the name matches an entry in access.config.js
+ *   admin     - the profile was blocked from the admin console; tracker.js
+ *               asks the server and caches the answer per profile id
  *   name      - the name cannot be anybody's name ("\", "123", "a", "asdf!!")
- *   webhook   - `requireWebhook` is on and Profile > Integrations > Webhook is
- *               unset, or points at an id webhook.config.js no longer lists
  *
  * Exposes:
  *
@@ -20,9 +20,8 @@
  *                                          profile is saved (every autosave)
  *   window.RTAccess.blockedTabs()        - ['preview'] etc, or [] when allowed
  *   window.RTAccess.isBlockedTab(id)     - convenience for one tab id
- *   window.RTAccess.reason()             - 'blocklist' | 'webhook' | null
- *   window.RTAccess.requiresWebhook()    - is a webhook a precondition here?
- *   window.RTAccess.hasWebhook()         - does the profile satisfy it?
+ *   window.RTAccess.reason()             - 'blocklist' | 'admin' | 'name' | null
+ *   window.RTAccess.refresh()            - re-check, e.g. after the server answers
  *   window.RTAccess.isBlocked(name)      - the raw name test, for any caller
  *   window.RTAccess.fallbackTab()        - tab to fall back to when kicked out
  *   window.RTAccess.message(reason)      - text to show in a blocked tab
@@ -34,10 +33,10 @@
  *
  *   document.addEventListener('resume-tailor:access-changed', e => {
  *     e.detail.blockedTabs  // string[]
- *     e.detail.reason       // 'blocklist' | 'webhook' | null
+ *     e.detail.reason       // 'blocklist' | 'admin' | 'name' | null
  *   });
  *
- * The profile name never leaves the page - this file makes no requests.
+ * This file makes no requests. (tracker.js does: see the top of that file.)
  *
  * ON THE HASHES: blocklist entries are stored as salted SHA-256 digests so the
  * names are not readable in this repo or in devtools. That is obfuscation, not
@@ -57,7 +56,7 @@
   var MAX_NAME = 120;     // longer input is truncated before hashing
   var MAX_CACHE = 512;
 
-  var currentProfile = { name: '', webhookId: '' };
+  var currentProfile = { name: '', id: '' };
   var currentTabs = [];
   var currentReason = null;
   var warned = {};
@@ -581,44 +580,21 @@
     return !nameRegex().test(v);
   }
 
-  /* --------------------------------------------------- webhook rule --- */
-  /* `requireWebhook` makes the Profile > Integrations > Webhook dropdown a
-     precondition: until it points at an endpoint that webhook.config.js still
-     lists, the profile is treated exactly like a blocked one. */
+  /* ----------------------------------------------------- admin block --- */
+  /* A profile blocked from the admin console. The answer comes from the server
+     via tracker.js, cached per profile id so it holds from the first render of
+     the next visit, before the network has answered. */
 
-  function webhookOptions() {
-    try {
-      var o = window.RTWebhookOptions && window.RTWebhookOptions();
-      return Array.isArray(o) ? o : [];
-    } catch (e) { return []; }
+  function adminBlocked(id) {
+    try { return !!(id && window.RTTracker && window.RTTracker.isBlocked(id)); } catch (e) { return false; }
   }
 
-  function requiresWebhook() {
-    var c = cfg();
-    if (!c || c.requireWebhook !== true) return false;
-    /* No endpoints to pick from means no profile could ever satisfy the rule,
-       which would lock everyone out of the app. Refuse to enforce it. */
-    if (webhookOptions().length === 0) {
-      warnOnce('rw-empty', 'access.config.js sets requireWebhook: true, but webhook.config.js offers no usable endpoint, so no profile could ever satisfy it. The requirement is ignored until at least one endpoint exists.');
-      return false;
-    }
-    return true;
-  }
-
-  function hasWebhook(id) {
-    id = str(id);
-    if (!id) return false;
-    var o = webhookOptions();
-    for (var i = 0; i < o.length; i++) if (o[i] && o[i].id === id) return true;
-    return false;   // selected, but no longer listed in webhook.config.js
-  }
-
-  /* 'blocklist', 'name', 'webhook', or null when the profile is fine. */
+  /* 'blocklist', 'admin', 'name', or null when the profile is fine. */
   function reasonFor(p) {
     if (!cfg()) return null;
     if (isBlocked(p.name)) return 'blocklist';
+    if (adminBlocked(p.id)) return 'admin';
     if (implausibleName(p.name)) return 'name';
-    if (requiresWebhook() && !hasWebhook(p.webhookId)) return 'webhook';
     return null;
   }
 
@@ -687,8 +663,8 @@
 
   function setProfile(profile) {
     currentProfile = profile && typeof profile === 'object'
-      ? { name: str(profile.fullName), webhookId: str(profile.webhookId) }
-      : { name: str(profile), webhookId: '' };
+      ? { name: str(profile.fullName), id: str(profile.rtProfileId) }
+      : { name: str(profile), id: '' };
     return refresh();
   }
 
@@ -699,7 +675,7 @@
       var raw = localStorage.getItem(PROFILE_KEY);
       if (raw) {
         var saved = JSON.parse(raw);
-        currentProfile = { name: str(saved.fullName), webhookId: str(saved.webhookId) };
+        currentProfile = { name: str(saved.fullName), id: str(saved.rtProfileId) };
       }
     } catch (e) { /* no storage, or not JSON - treat as no profile */ }
     currentReason = reasonFor(currentProfile);
@@ -718,16 +694,11 @@
     message: message,
     refresh: refresh,
     event: EVENT,
-    /* Why the current profile is blocked: 'blocklist', 'name', 'webhook', null. */
+    /* Why the current profile is blocked: 'blocklist', 'admin', 'name', null. */
     reason: function () { return currentReason; },
     /* Does this text fail the "could be a person's name" rule? Used by the
        Profile tab to explain itself; blank counts only when allowEmpty is off. */
     implausibleName: implausibleName,
-    /* Is a webhook currently a precondition for generating? False when the rule
-       is off, or when webhook.config.js lists nothing to pick. */
-    requiresWebhook: requiresWebhook,
-    /* Does the current profile point at an endpoint that still exists? */
-    hasWebhook: function () { return hasWebhook(currentProfile.webhookId); },
     /* Turn a name into the { hash, len } pair that goes in the config. Uses the
        salt / hashIterations / caseSensitive currently loaded, so every entry has
        to be regenerated if you change any of those. */

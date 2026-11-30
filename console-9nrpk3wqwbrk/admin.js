@@ -1,0 +1,572 @@
+/* Resume Tailor - admin console
+ *
+ * Unlisted page. What actually protects the data is the database: every table
+ * is closed to the public key, and only the one admin account (checked inside
+ * Supabase by rt_is_admin, never named here) can read it or block profiles.
+ * A visitor who finds this page sees a sign-in form and nothing else.
+ *
+ * The Supabase url and publishable key come encrypted from
+ * ../assets/tracker.config.js and are decrypted with its urlKey.
+ *
+ * Everything shown comes from visitors (names, companies, JSON, browsers), so
+ * it is only ever written with textContent - never as HTML.
+ */
+(function () {
+  'use strict';
+
+  var SESSION_KEY = 'rt-console-session';
+  var ACTIVE_REFRESH_MS = 15000;
+  var app = document.getElementById('app');
+  var api = null;        // { url, key }
+  var session = null;    // { access_token, refresh_token, expires_at }
+  var timers = [];
+  var renderSeq = 0;
+
+  /* ------------------------------------------------------------- dom --- */
+
+  function h(tag, attrs) {
+    var el = document.createElement(tag);
+    if (attrs) {
+      for (var k in attrs) {
+        if (!Object.prototype.hasOwnProperty.call(attrs, k) || attrs[k] == null || attrs[k] === false) continue;
+        var v = attrs[k];
+        if (k === 'class') el.className = v;
+        else if (k === 'text') el.textContent = v;
+        else if (k.slice(0, 2) === 'on') el.addEventListener(k.slice(2), v);
+        else if (k in el && typeof v !== 'string') el[k] = v;
+        else el.setAttribute(k, v === true ? '' : String(v));
+      }
+    }
+    append(el, [].slice.call(arguments, 2));
+    return el;
+  }
+
+  function append(el, kids) {
+    for (var i = 0; i < kids.length; i++) {
+      var c = kids[i];
+      if (c == null || c === false) continue;
+      if (Array.isArray(c)) append(el, c);
+      else el.appendChild(typeof c === 'object' ? c : document.createTextNode(String(c)));
+    }
+  }
+
+  function mount(node) {
+    app.textContent = '';
+    app.appendChild(node);
+  }
+
+  /* --------------------------------------------------------- formats --- */
+
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+
+  function fmtTime(iso) {
+    if (!iso) return '';
+    var d = new Date(iso);
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
+  function ago(iso) {
+    if (!iso) return '';
+    var s = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+    if (s < 60) return s + 's ago';
+    if (s < 3600) return Math.floor(s / 60) + 'm ago';
+    if (s < 86400) return Math.floor(s / 3600) + 'h ago';
+    return Math.floor(s / 86400) + 'd ago';
+  }
+
+  function when(iso) {
+    return h('span', { title: fmtTime(iso), text: ago(iso) });
+  }
+
+  function browser(ua) {
+    ua = ua || '';
+    if (!ua) return '';
+    var b = /Edg\//.test(ua) ? 'Edge' : /OPR\//.test(ua) ? 'Opera' : /Firefox\//.test(ua) ? 'Firefox'
+      : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'Other';
+    var o = /Windows/.test(ua) ? 'Windows' : /Android/.test(ua) ? 'Android' : /iPhone|iPad|iPod/.test(ua) ? 'iOS'
+      : /Mac OS X|Macintosh/.test(ua) ? 'macOS' : /CrOS/.test(ua) ? 'ChromeOS' : /Linux/.test(ua) ? 'Linux' : '';
+    return b + (o ? ' · ' + o : '');
+  }
+
+  function nameOf(n) { return n && String(n).trim() ? String(n) : '(no name)'; }
+
+  function isActive(iso) { return iso && Date.now() - new Date(iso).getTime() < 120000; }
+
+  function badge(text, kind) { return h('span', { class: 'badge ' + (kind || ''), text: text }); }
+
+  function status(blocked) { return blocked ? badge('Blocked', 'bad') : badge('Allowed', 'ok'); }
+
+  function link(href, text) { return h('a', { href: href, text: text }); }
+
+  function table(cols, rows, empty) {
+    if (!rows.length) return h('p', { class: 'empty', text: empty || 'Nothing here yet.' });
+    return h('div', { class: 'scroll' },
+      h('table', null,
+        h('thead', null, h('tr', null, cols.map(function (c) { return h('th', { text: c }); }))),
+        h('tbody', null, rows.map(function (r) {
+          return h('tr', null, r.map(function (cell) { return h('td', null, cell); }));
+        }))));
+  }
+
+  function quote(v) { return '"' + String(v).replace(/["\\]/g, '\\$&') + '"'; }
+
+  function safeFile(s, fallback) {
+    s = String(s || '').normalize('NFKD').replace(/[^\w-]+/g, '-').replace(/-{2,}/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+    return s || fallback;
+  }
+
+  /* ---------------------------------------------------------- crypto --- */
+
+  function b64bytes(s) {
+    var bin = atob(String(s).replace(/-/g, '+').replace(/_/g, '/'));
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function decrypt(keyB64, value) {
+    var raw = b64bytes(value);
+    return crypto.subtle.importKey('raw', b64bytes(keyB64), { name: 'AES-GCM' }, false, ['decrypt'])
+      .then(function (k) { return crypto.subtle.decrypt({ name: 'AES-GCM', iv: raw.slice(0, 12) }, k, raw.slice(12)); })
+      .then(function (b) { return new TextDecoder().decode(b); });
+  }
+
+  function loadApi() {
+    var c = window.RT_TRACKER_CONFIG || {};
+    if (!c.urlKey || !c.encryptedUrl || !c.encryptedKey) return Promise.reject(new Error('Configuration missing.'));
+    return Promise.all([decrypt(c.urlKey, c.encryptedUrl), decrypt(c.urlKey, c.encryptedKey)])
+      .then(function (v) { api = { url: v[0].replace(/\/+$/, ''), key: v[1] }; });
+  }
+
+  /* ------------------------------------------------------------ auth --- */
+
+  function saveSession(s) {
+    session = s;
+    try {
+      if (s) sessionStorage.setItem(SESSION_KEY, JSON.stringify(s));
+      else sessionStorage.removeItem(SESSION_KEY);
+    } catch (e) { /* storage off: session lasts until reload */ }
+  }
+
+  function fromToken(r) {
+    return {
+      access_token: r.access_token,
+      refresh_token: r.refresh_token,
+      expires_at: r.expires_at || Math.floor(Date.now() / 1000) + (r.expires_in || 3600)
+    };
+  }
+
+  function authCall(grant, body) {
+    return fetch(api.url + '/auth/v1/token?grant_type=' + grant, {
+      method: 'POST',
+      headers: { apikey: api.key, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (j) {
+        if (!res.ok) throw new Error(j.error_description || j.msg || j.message || 'Sign-in failed.');
+        return fromToken(j);
+      });
+    });
+  }
+
+  var refreshing = null;
+  function refresh() {
+    if (!session || !session.refresh_token) return Promise.reject(new Error('Signed out.'));
+    if (!refreshing) {
+      refreshing = authCall('refresh_token', { refresh_token: session.refresh_token })
+        .then(function (s) { saveSession(s); refreshing = null; }, function (e) { refreshing = null; throw e; });
+    }
+    return refreshing;
+  }
+
+  function fresh() {
+    if (!session) return Promise.reject(new Error('Signed out.'));
+    if (session.expires_at * 1000 - Date.now() > 60000) return Promise.resolve();
+    return refresh();
+  }
+
+  function signOut(message) {
+    var token = session && session.access_token;
+    saveSession(null);
+    if (token) {
+      fetch(api.url + '/auth/v1/logout', { method: 'POST', headers: { apikey: api.key, Authorization: 'Bearer ' + token } })
+        .catch(function () { /* already signed out locally */ });
+    }
+    location.hash = '';
+    renderLogin(message);
+  }
+
+  /* ------------------------------------------------------------ data --- */
+
+  function req(method, path, body, retried) {
+    return fresh().then(function () {
+      var headers = { apikey: api.key, Authorization: 'Bearer ' + session.access_token };
+      if (body !== undefined) headers['Content-Type'] = 'application/json';
+      if (method === 'DELETE') headers.Prefer = 'return=minimal';
+      return fetch(api.url + '/rest/v1/' + path, { method: method, headers: headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    }).then(function (res) {
+      if (res.status === 401 && !retried) return refresh().then(function () { return req(method, path, body, true); });
+      return res.text().then(function (t) {
+        var j = null;
+        try { j = t ? JSON.parse(t) : null; } catch (e) { /* empty */ }
+        if (!res.ok) {
+          if (res.status === 401) { signOut('Your session expired. Sign in again.'); throw new Error('Signed out.'); }
+          throw new Error((j && (j.message || j.msg)) || ('Request failed (' + res.status + ').'));
+        }
+        return j;
+      });
+    });
+  }
+
+  function get(path) { return req('GET', path); }
+  function rpc(name, args) { return req('POST', 'rpc/' + name, args || {}); }
+
+  /* ----------------------------------------------------------- shell --- */
+
+  function clearTimers() {
+    while (timers.length) clearInterval(timers.pop());
+  }
+
+  var TABS = [['#/active', 'Active now'], ['#/profiles', 'Profiles'], ['#/generations', 'Generations']];
+
+  function shell(current, content) {
+    return h('div', { class: 'shell' },
+      h('header', { class: 'top' },
+        h('strong', { class: 'brand', text: 'Console' }),
+        h('nav', null, TABS.map(function (t) {
+          return h('a', { href: t[0], class: current === t[0] ? 'on' : '', text: t[1] });
+        })),
+        h('button', { class: 'ghost', type: 'button', text: 'Sign out', onclick: function () { signOut(); } })),
+      h('main', null, content));
+  }
+
+  function errorBox(e) {
+    return h('p', { class: 'error', role: 'alert', text: (e && e.message) || String(e) });
+  }
+
+  function loading() { return h('p', { class: 'empty', text: 'Loading…' }); }
+
+  /* Renders a view; stale async results from a previous route are dropped. */
+  function view(current, build) {
+    clearTimers();
+    var seq = ++renderSeq;
+    var slot = h('div', null, loading());
+    mount(shell(current, slot));
+    var guard = function (fn) { return function (x) { if (seq === renderSeq) return fn(x); }; };
+    build(slot, guard);
+  }
+
+  function fill(slot, node) { slot.textContent = ''; append(slot, [node]); }
+
+  /* ----------------------------------------------------------- login --- */
+
+  function renderLogin(message) {
+    clearTimers();
+    var err = h('p', { class: 'error', role: 'alert', hidden: !message, text: message || '' });
+    var email = h('input', { type: 'email', autocomplete: 'username', required: true, id: 'email' });
+    var pass = h('input', { type: 'password', autocomplete: 'current-password', required: true, id: 'pass' });
+    var btn = h('button', { type: 'submit', text: 'Sign in' });
+    var form = h('form', {
+      class: 'login', novalidate: true,
+      onsubmit: function (e) {
+        e.preventDefault();
+        if (!email.value.trim() || !pass.value) { err.textContent = 'Enter your email and password.'; err.hidden = false; return; }
+        btn.disabled = true; btn.textContent = 'Signing in…'; err.hidden = true;
+        authCall('password', { email: email.value.trim(), password: pass.value })
+          .then(function (s) { saveSession(s); return rpc('rt_is_admin'); })
+          .then(function (ok) {
+            if (ok !== true) { signOut('This account has no access.'); return; }
+            pass.value = '';
+            if (!location.hash || location.hash === '#') location.hash = '#/active'; else route();
+          })
+          .catch(function (e2) {
+            err.textContent = e2.message === 'Invalid login credentials' ? 'Wrong email or password.' : e2.message;
+            err.hidden = false; btn.disabled = false; btn.textContent = 'Sign in';
+          });
+      }
+    },
+      h('h1', { text: 'Sign in' }),
+      h('label', { for: 'email', text: 'Email' }), email,
+      h('label', { for: 'pass', text: 'Password' }), pass,
+      err, btn);
+    mount(h('div', { class: 'center' }, form));
+    email.focus();
+  }
+
+  /* ---------------------------------------------------------- active --- */
+
+  function renderActive() {
+    view('#/active', function (slot, guard) {
+      var stamp = h('span', { class: 'muted' });
+      var body = h('div', null, loading());
+      fill(slot, h('section', null,
+        h('div', { class: 'head' }, h('h1', { text: 'Active now' }), stamp),
+        h('p', { class: 'muted', text: 'Tabs that reported within the last 2 minutes. Refreshes every 15 seconds.' }),
+        body));
+      var load = function () {
+        get('active_sessions?select=*&order=last_seen.desc').then(guard(function (rows) {
+          stamp.textContent = rows.length + ' active · updated ' + fmtTime(new Date().toISOString()).slice(11);
+          fill(body, table(['Name', 'Status', 'IP address', 'Browser', 'Started', 'Last seen'], rows.map(function (r) {
+            return [link('#/p/' + r.profile_id, nameOf(r.full_name)), status(r.blocked), r.ip || '', browser(r.user_agent), when(r.started_at), when(r.last_seen)];
+          }), 'No one is active right now.'));
+        }), guard(function (e) { fill(body, errorBox(e)); }));
+      };
+      load();
+      timers.push(setInterval(load, ACTIVE_REFRESH_MS));
+    });
+  }
+
+  /* -------------------------------------------------------- profiles --- */
+
+  var profileFilter = { q: '', blocked: false };
+
+  function renderProfiles() {
+    view('#/profiles', function (slot, guard) {
+      var body = h('div', null, loading());
+      var search = h('input', { type: 'search', placeholder: 'Search full name', value: profileFilter.q, 'aria-label': 'Search full name' });
+      var onlyBlocked = h('input', { type: 'checkbox', id: 'only-blocked', checked: profileFilter.blocked });
+      var t = null;
+      var load = function () {
+        var q = 'profiles?select=id,full_name,first_seen,last_seen,blocked,generations(count)&order=last_seen.desc&limit=200';
+        if (profileFilter.q) q += '&full_name=ilike.' + encodeURIComponent('*' + profileFilter.q + '*');
+        if (profileFilter.blocked) q += '&blocked=is.true';
+        get(q).then(guard(function (rows) {
+          fill(body, table(['Name', 'Status', 'Resumes', 'First seen', 'Last seen'], rows.map(function (r) {
+            var n = r.generations && r.generations[0] ? r.generations[0].count : 0;
+            return [link('#/p/' + r.id, nameOf(r.full_name)), status(r.blocked), String(n), when(r.first_seen),
+              h('span', null, when(r.last_seen), isActive(r.last_seen) ? badge('Active', 'live') : null)];
+          }), profileFilter.q || profileFilter.blocked ? 'No profiles match.' : 'No profiles yet.'));
+        }), guard(function (e) { fill(body, errorBox(e)); }));
+      };
+      search.addEventListener('input', function () {
+        clearTimeout(t);
+        t = setTimeout(function () { profileFilter.q = search.value.trim(); load(); }, 300);
+      });
+      onlyBlocked.addEventListener('change', function () { profileFilter.blocked = onlyBlocked.checked; load(); });
+      fill(slot, h('section', null,
+        h('div', { class: 'head' }, h('h1', { text: 'Profiles' })),
+        h('div', { class: 'tools' }, search, h('label', { class: 'check', for: 'only-blocked' }, onlyBlocked, ' Blocked only')),
+        body));
+      load();
+    });
+  }
+
+  /* ----------------------------------------------------- generations --- */
+
+  var genFilter = { q: '' };
+
+  function renderGenerations() {
+    view('#/generations', function (slot, guard) {
+      var body = h('div', null, loading());
+      var search = h('input', { type: 'search', placeholder: 'Search company or role', value: genFilter.q, 'aria-label': 'Search company or role' });
+      var t = null;
+      var load = function () {
+        var q = 'generations?select=id,created_at,company,role,profile_blocked,profile_id,profiles(full_name)&order=created_at.desc&limit=200';
+        if (genFilter.q) {
+          var v = quote('*' + genFilter.q + '*');
+          q += '&or=' + encodeURIComponent('(company.ilike.' + v + ',role.ilike.' + v + ')');
+        }
+        get(q).then(guard(function (rows) {
+          fill(body, table(['Time', 'Name', 'Company', 'Role', ''], rows.map(function (r) {
+            return [link('#/g/' + r.id, fmtTime(r.created_at)), link('#/p/' + r.profile_id, nameOf(r.profiles && r.profiles.full_name)),
+              r.company || '', r.role || '', r.profile_blocked ? badge('While blocked', 'bad') : ''];
+          }), genFilter.q ? 'No resumes match.' : 'No resumes generated yet.'));
+        }), guard(function (e) { fill(body, errorBox(e)); }));
+      };
+      search.addEventListener('input', function () {
+        clearTimeout(t);
+        t = setTimeout(function () { genFilter.q = search.value.trim(); load(); }, 300);
+      });
+      fill(slot, h('section', null,
+        h('div', { class: 'head' }, h('h1', { text: 'Generations' })),
+        h('div', { class: 'tools' }, search),
+        body));
+      load();
+    });
+  }
+
+  /* --------------------------------------------------------- profile --- */
+
+  function renderProfile(id) {
+    view('#/profiles', function (slot, guard) {
+      var eq = 'eq.' + encodeURIComponent(id);
+      Promise.all([
+        get('profiles?id=' + eq + '&select=*'),
+        get('profile_names?profile_id=' + eq + '&select=full_name,seen_at&order=seen_at.asc'),
+        get('sessions?profile_id=' + eq + '&select=id,ip,user_agent,started_at,last_seen&order=last_seen.desc&limit=200'),
+        get('generations?profile_id=' + eq + '&select=id,created_at,company,role,profile_blocked&order=created_at.desc&limit=500')
+      ]).then(guard(function (r) {
+        var p = r[0] && r[0][0];
+        if (!p) { fill(slot, h('section', null, h('p', { class: 'empty', text: 'Profile not found. It may have been deleted.' }), link('#/profiles', '← Profiles'))); return; }
+        var names = r[1], sessions = r[2], gens = r[3];
+        var linkedSlot = h('div', null, loading());
+
+        fill(slot, h('section', null,
+          link('#/profiles', '← Profiles'),
+          h('div', { class: 'head' }, h('h1', { text: nameOf(p.full_name) }), status(p.blocked)),
+          h('dl', { class: 'facts' },
+            h('dt', { text: 'Profile id' }), h('dd', { class: 'mono', text: p.id }),
+            h('dt', { text: 'First seen' }), h('dd', { text: fmtTime(p.first_seen) }),
+            h('dt', { text: 'Last seen' }), h('dd', null, fmtTime(p.last_seen) + ' (', when(p.last_seen), ')'),
+            p.blocked ? [h('dt', { text: 'Blocked' }), h('dd', { text: fmtTime(p.blocked_at) + (p.block_reason ? ' - ' + p.block_reason : '') })] : null),
+          blockPanel(p),
+          h('h2', { text: 'Name history' }),
+          table(['Full name', 'First used'], names.map(function (n) { return [n.full_name, fmtTime(n.seen_at)]; }), 'No name recorded.'),
+          h('h2', { text: 'Sessions' }),
+          table(['IP address', 'Browser', 'Started', 'Last seen'], sessions.map(function (s) {
+            return [s.ip || '', browser(s.user_agent), fmtTime(s.started_at), h('span', null, when(s.last_seen), isActive(s.last_seen) ? badge('Active', 'live') : null)];
+          }), 'No sessions.'),
+          h('h2', { text: 'Generated resumes (' + gens.length + ')' }),
+          table(['Time', 'Company', 'Role', ''], gens.map(function (g) {
+            return [link('#/g/' + g.id, fmtTime(g.created_at)), g.company || '', g.role || '', g.profile_blocked ? badge('While blocked', 'bad') : ''];
+          }), 'No resumes generated.'),
+          h('h2', { text: 'Linked profiles' }),
+          h('p', { class: 'muted', text: 'Other profiles seen on the same browser or IP address - useful for spotting a blocked person starting over.' }),
+          linkedSlot,
+          h('h2', { class: 'danger-title', text: 'Delete' }),
+          h('p', { class: 'muted', text: 'Removes this profile with its name history, sessions and resumes. This cannot be undone.' }),
+          h('button', {
+            type: 'button', class: 'danger', text: 'Delete profile and records',
+            onclick: function () {
+              if (!confirm('Delete "' + nameOf(p.full_name) + '" and all of its records? This cannot be undone.')) return;
+              req('DELETE', 'profiles?id=' + eq).then(function () { location.hash = '#/profiles'; }, function (e) { alert(e.message); });
+            }
+          })));
+
+        loadLinked(p, sessions, linkedSlot, guard);
+      }), guard(function (e) { fill(slot, errorBox(e)); }));
+    });
+  }
+
+  function blockPanel(p) {
+    var box = h('div', { class: 'panel' });
+    var busy = function (btn, label) { btn.disabled = true; btn.textContent = label; };
+    if (p.blocked) {
+      var un = h('button', {
+        type: 'button', text: 'Unblock profile',
+        onclick: function () {
+          busy(un, 'Unblocking…');
+          rpc('rt_set_block', { p_profile_id: p.id, p_blocked: false }).then(route, function (e) { alert(e.message); route(); });
+        }
+      });
+      append(box, [h('p', { text: 'This profile cannot open the Preview tab. Its other activity is still recorded.' }), un]);
+    } else {
+      var reason = h('input', { type: 'text', maxlength: '500', placeholder: 'Reason (only you see this)', 'aria-label': 'Block reason' });
+      var b = h('button', {
+        type: 'button', class: 'danger', text: 'Block profile',
+        onclick: function () {
+          busy(b, 'Blocking…');
+          rpc('rt_set_block', { p_profile_id: p.id, p_blocked: true, p_reason: reason.value.trim() || null }).then(route, function (e) { alert(e.message); route(); });
+        }
+      });
+      append(box, [h('p', { text: 'Blocking hides the Preview tab for this profile within a minute, on every browser it is used in. Other profiles are not affected.' }),
+        h('div', { class: 'tools' }, reason, b)]);
+    }
+    return box;
+  }
+
+  function loadLinked(p, sessions, slot, guard) {
+    var ips = [];
+    sessions.forEach(function (s) { if (s.ip && ips.indexOf(s.ip) === -1) ips.push(s.ip); });
+    var notMe = '&id=neq.' + encodeURIComponent(p.id);
+    var jobs = [
+      p.device_id ? get('profiles?device_id=eq.' + encodeURIComponent(p.device_id) + notMe + '&select=id,full_name,blocked,last_seen&limit=100') : Promise.resolve([]),
+      ips.length ? get('sessions?ip=in.' + encodeURIComponent('(' + ips.slice(0, 50).map(quote).join(',') + ')') + '&profile_id=neq.' + encodeURIComponent(p.id) +
+        '&select=profile_id,ip,profiles(full_name,blocked,last_seen)&order=last_seen.desc&limit=500') : Promise.resolve([])
+    ];
+    Promise.all(jobs).then(guard(function (r) {
+      var map = {};
+      r[0].forEach(function (x) { map[x.id] = { id: x.id, name: x.full_name, blocked: x.blocked, last: x.last_seen, why: ['same browser'] }; });
+      r[1].forEach(function (s) {
+        var pr = s.profiles || {};
+        var m = map[s.profile_id] || (map[s.profile_id] = { id: s.profile_id, name: pr.full_name, blocked: pr.blocked, last: pr.last_seen, why: [] });
+        var tag = 'IP ' + s.ip;
+        if (m.why.indexOf(tag) === -1) m.why.push(tag);
+      });
+      var rows = Object.keys(map).map(function (k) { return map[k]; });
+      rows.sort(function (a, b) { return String(b.last).localeCompare(String(a.last)); });
+      fill(slot, table(['Name', 'Status', 'Shared', 'Last seen'], rows.map(function (m) {
+        return [link('#/p/' + m.id, nameOf(m.name)), status(m.blocked), m.why.join(', '), when(m.last)];
+      }), 'No other profiles share this browser or IP address.'));
+    }), guard(function (e) { fill(slot, errorBox(e)); }));
+  }
+
+  /* ------------------------------------------------------ generation --- */
+
+  function renderGeneration(id) {
+    view('#/generations', function (slot, guard) {
+      get('generations?id=eq.' + encodeURIComponent(id) + '&select=*,profiles(full_name)').then(guard(function (rows) {
+        var g = rows && rows[0];
+        if (!g) { fill(slot, h('section', null, h('p', { class: 'empty', text: 'Resume not found. It may have been deleted.' }), link('#/generations', '← Generations'))); return; }
+        var name = nameOf(g.profiles && g.profiles.full_name);
+        var text = JSON.stringify(g.resume, null, 2);
+        var copyBtn = h('button', {
+          type: 'button', class: 'ghost', text: 'Copy JSON',
+          onclick: function () {
+            navigator.clipboard.writeText(text).then(function () { copyBtn.textContent = 'Copied'; setTimeout(function () { copyBtn.textContent = 'Copy JSON'; }, 1500); },
+              function () { alert('Copy failed - select the text below instead.'); });
+          }
+        });
+        fill(slot, h('section', null,
+          link('#/generations', '← Generations'),
+          h('div', { class: 'head' }, h('h1', { text: (g.company || 'Unknown company') + (g.role ? ' · ' + g.role : '') }),
+            g.profile_blocked ? badge('While blocked', 'bad') : null),
+          h('dl', { class: 'facts' },
+            h('dt', { text: 'Profile' }), h('dd', null, link('#/p/' + g.profile_id, name)),
+            h('dt', { text: 'Company' }), h('dd', { text: g.company || '' }),
+            h('dt', { text: 'Role' }), h('dd', { text: g.role || '' }),
+            h('dt', { text: 'Generated' }), h('dd', { text: fmtTime(g.created_at) })),
+          h('div', { class: 'tools' },
+            h('button', {
+              type: 'button', text: 'Download JSON',
+              onclick: function () {
+                var a = h('a', {
+                  href: URL.createObjectURL(new Blob([text], { type: 'application/json' })),
+                  download: 'resume-' + safeFile(name, 'profile') + '-' + safeFile(g.company, 'company') + '-' + String(g.created_at).slice(0, 10) + '.json'
+                });
+                document.body.appendChild(a); a.click(); a.remove();
+                setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+              }
+            }),
+            copyBtn,
+            h('button', {
+              type: 'button', class: 'danger', text: 'Delete',
+              onclick: function () {
+                if (!confirm('Delete this resume record? This cannot be undone.')) return;
+                req('DELETE', 'generations?id=eq.' + encodeURIComponent(g.id)).then(function () { location.hash = '#/p/' + g.profile_id; }, function (e) { alert(e.message); });
+              }
+            })),
+          h('pre', { class: 'json', text: text })));
+      }), guard(function (e) { fill(slot, errorBox(e)); }));
+    });
+  }
+
+  /* ----------------------------------------------------------- route --- */
+
+  var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  function route() {
+    if (!session) { renderLogin(); return; }
+    var hash = location.hash || '';
+    var m;
+    if ((m = hash.match(/^#\/p\/(.+)$/)) && UUID.test(m[1])) renderProfile(m[1]);
+    else if ((m = hash.match(/^#\/g\/(\d+)$/))) renderGeneration(m[1]);
+    else if (hash === '#/profiles') renderProfiles();
+    else if (hash === '#/generations') renderGenerations();
+    else if (hash === '#/active') renderActive();
+    else location.hash = '#/active';
+  }
+
+  window.addEventListener('hashchange', route);
+
+  loadApi().then(function () {
+    try { session = JSON.parse(sessionStorage.getItem(SESSION_KEY) || 'null'); } catch (e) { session = null; }
+    if (!session) { renderLogin(); return; }
+    // A stored session is re-checked, so a revoked admin is turned away.
+    fresh().then(function () { return rpc('rt_is_admin'); }).then(function (ok) {
+      if (ok !== true) signOut('This account has no access.'); else route();
+    }, function () { signOut(); });
+  }, function (e) {
+    mount(h('div', { class: 'center' }, errorBox(e)));
+  });
+})();

@@ -62,3 +62,6 @@ $RECYCLE.BIN/
 # Patch backups of the shipped bundle (git history is the real rollback,
 # and anything committed here is served publicly by GitHub Pages)
 *.orig
+
+# Supabase setup SQL contains the admin email; keep it out of the public Pages repo
+supabase/

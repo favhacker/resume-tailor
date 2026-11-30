@@ -1,286 +1,185 @@
 /*RT_ACCESS_EMBED_START*/(function(){
-/* --- webhook.config.js --- */
-/* Resume Tailor - webhook options
+/* --- tracker.config.js --- */
+/* Resume Tailor - activity tracking (Supabase)
  *
- * The list below populates the dropdown in the app under
- * Profile > Integrations > Webhook. Whichever entry the user picks is saved
- * with their profile like any other field.
- *
- * Choosing an endpoint is OPTIONAL - the dropdown always offers "None", and
- * with nothing selected no request is made. Events are still logged to the
- * console and dispatched as DOM events either way.
- *
- * This file is the editable source of truth for the list, but it is NO LONGER
- * served on its own - it is baked into the app bundle alongside the access
- * guard, so neither can be defeated by blocking a request. After editing, run:
+ * Read by assets/tracker.js, which is baked into the app bundle together with
+ * the access guard (see embed-access.mjs), and by the admin console. After
+ * editing, run:
  *
  *     node embed-access.mjs && node stamp-cache-version.mjs
  *
- * Editing it through GitHub's web UI alone will NOT change the live page.
+ * What is recorded, and nothing else:
+ *   - each profile's id and full name, plus a row whenever the name changes
+ *   - each open tab (session): IP address and browser, recorded by the server
+ *   - each generated resume: target company, role, and the AI's JSON response
  *
- * Each event sends: the profile name, the target company (resume.generated),
- * the user's public IP address and country (see clientInfo below), and counts
- * and flags about the profile / resume. Email, phone, location, links,
- * summary, bullet text, skill names and endpoint URLs are never sent. See the
- * redact section of assets/webhook.js.
+ * The server decides whether a profile is blocked; blocked profiles lose the
+ * Preview tab the same way a blocklisted name does.
  *
- * The exception is `attachJson` below, which uploads the JSON behind each
- * generated resume to Discord as a downloadable file. That IS the resume
- * content. It is off by nothing but that one switch, so read its note.
+ * ENCRYPTED VALUES: the project url and the publishable key are stored
+ * AES-256-GCM encrypted with `urlKey`. Make a new value with:
  *
- * Name and IP address are personal data. If other people use this page, tell
- * them it is collected and where it goes.
+ *     node encrypt-value.mjs "<url or key>"
+ *
+ * The key ships with the page, so this keeps the values out of the repo as
+ * plain text and away from scrapers. It does not make them secret, and the
+ * browser shows the decrypted url and key in devtools on every request. That
+ * is fine for these two: the database rules decide what they can do.
+ *
+ * NEVER put the service_role / secret key here, encrypted or not.
  */
-window.RT_WEBHOOK_CONFIG = {
-  // Master switch. false disables delivery, logging and DOM events entirely.
+window.RT_TRACKER_CONFIG = {
+  // Master switch. false sends nothing and leaves blocking to the name rules.
   enabled: true,
 
-  // Console logging of every event. Set false to quieten it.
-  log: true,
+  // Console logging of what is sent. Leave false in production.
+  log: false,
 
-  /* The dropdown items. Replace these with your own.
-   *
-   *   id    - stable key stored in the profile. Keep it stable: changing an id
-   *           orphans any profile that had it selected (the app shows a clear
-   *           warning when that happens). Changing the url is always safe.
-   *   label - what the user sees in the dropdown.
-   *   type  - wire format:
-   *             'generic' (default) - POSTs the JSON event envelope as-is.
-   *             'discord'           - sends a Discord message (one embed per
-   *                                   event, @mentions disabled). The url must
-   *                                   be https://discord.com/api/webhooks/{id}/{token}.
-   *                                   Left out, a Discord url is detected
-   *                                   automatically.
-   *   url   - where events are POSTed. Must be http(s).
-   *   encryptedUrl - use instead of `url` to keep it out of the repo as plain
-   *           text. Generate with: node encrypt-webhook.mjs "<url>"
-   *           Give `type` explicitly with it, since the url cannot be
-   *           inspected until the page has decrypted it.
-   *   mode  - optional, per-endpoint override of the global `mode` below
-   *           (always 'cors' for Discord, which requires JSON).
-   *   headers - optional, per-endpoint extra headers (merged over the global).
-   *
-   *   Discord-only, all optional:
-   *   username   - overrides the webhook's display name. 1-80 chars, and may
-   *                not contain "clyde" or "discord" (Discord rejects those).
-   *   avatarUrl  - overrides the webhook's avatar image (http(s) url).
-   *   threadId   - post into this existing thread (numeric id).
-   *   threadName - for forum/media channels: create a thread with this name.
-   *                Discord requires threadId or threadName for those channels.
-   *
-   * These URLs ship to the browser. encryptedUrl hides one from the repo and
-   * from scrapers, but the key ships too and the decrypted url is visible in
-   * devtools whenever an event is sent. A Discord webhook url contains its
-   * token, so anyone who gets it can post to (or delete) the webhook.
-   * Regenerate it in Discord if it is abused.
-   */
-  endpoints: [
-    { id: "Olek's Server", label: 'oleks-discord', type: 'discord', encryptedUrl: 'thDdYycKyxXzSlFxV7t_a6Ndsj3P3-Ps8_ULO8oCpbfSQ8pGsiUeOos3Xi1KmhvWTfzxcTKx-GINaewmVvx0XeH74AVs3R05iGTVUTYz7IdCtYlka6foGehmWT2dnc81tQozSwXdHuK9c_tvyk4x1-CFuvvqJ7CNXZ37dxmgPUkaSnoDBGUveP9ICdtbCnK9np5-_FA' },
-  ],
+  /* AES-256-GCM key (base64url) for the two values below. Changing it means
+     re-encrypting both with encrypt-value.mjs. */
+  urlKey: '6r1N7XVrYnr5n01oCcvBhThBOlq7wiXhvlb0Bey2MW0',
 
-  // Used when a profile has nothing selected yet. Leave '' to default to None.
-  defaultEndpointId: '',
+  // Supabase project url and publishable key, encrypted with urlKey.
+  encryptedUrl: 'N0SB1W48xGJ-X3XmvnqkzVeHXYgEkd1xfYqFJGGRaZ2rpXzihZKe_-l8LLAX8Ljv-kMfg2cfZswOMX_nQ9tdFsHyZMQ',
+  encryptedKey: 'a5RncJ9aUX_S5bBDkCmYZl19l-QUBZuYZlkyWYtdvNECYx9GMAFZuIrCxmFu7U-mxG_hAGIYnEcvdmNRvUlA1djdlsoaHbNdysw',
 
-  // 'cors'    - normal POST; your endpoint must send Access-Control-Allow-Origin.
-  //             Delivery success/failure is known, so retries work properly.
-  // 'no-cors' - fire-and-forget for generic endpoints without CORS headers
-  //             (e.g. some Zapier / Make hooks). The browser hides the response,
-  //             so failures cannot be detected and retries are best-effort.
-  //             Not used for Discord, which supports CORS.
-  mode: 'cors',
-
-  // Extra headers for every endpoint, e.g. { 'X-Api-Key': '...' }. Ignored when
-  // the effective mode is 'no-cors', which only permits a simple Content-Type.
-  headers: {},
-
-  /* Attach the JSON response that produced the resume to the Discord message,
-     as a downloadable .json file, whenever resume.generated fires.
-     Discord shows it as an attachment you can click to download.
-
-     READ THIS BEFORE TURNING IT ON: every other field this file sends is a
-     count or a flag. The attachment is the real thing - the tailored summary,
-     the bullet sentences, the skill names, the target company. Turning this on
-     means the resume content itself leaves the page and is stored by Discord,
-     readable by anyone who can see the channel and retained until the message
-     is deleted. If other people use this page, tell them.
-
-     enabled   - false sends the message with no attachment, as before.
-     maxBytes  - skip the attachment if the JSON is larger than this. Discord
-                 caps uploads (8MB on a free server) and the file is also held
-                 in localStorage while a failed send waits to retry.
-     pretty    - re-indent the JSON for readability. If it does not parse, it
-                 is attached exactly as it was.
-     filename  - {name} (the profile's full name), {company} and {date} are
-                 substituted; anything unsafe for a filename is stripped, so
-                 "Aron Bussey" + "Johnson Controls" gives
-                 resume-Aron-Bussey-Johnson-Controls-20261022.json.
-
-     Generic (non-Discord) endpoints are unaffected - their envelope stays
-     metadata-only. */
-  attachJson: {
-    enabled: true,
-    maxBytes: 1000000,
-    pretty: true,
-    filename: 'resume-{name}-{company}-{date}.json',
-
-    /* HOW IT ARRIVES: two messages. The summary embed first, then the JSON as
-       a plain attachment directly underneath. The second message is what gives
-       you Discord's own preview - scrollable, showing the whole file - and the
-       attachment never expires.
-
-       It has to be a separate message: Discord renders that preview only for a
-       plain attachment, and a plain attachment always sits ABOVE the embed it
-       is attached to.
-
-       A "Download JSON" link button is added underneath the file. Discord only
-       reveals the stored file's URL once the upload has landed, so that second
-       message is posted first and then edited to add the button; the edit is
-       best-effort, and if it is refused the file is already there to download.
-
-       NOTE: the button's link is signed by Discord and stops working after
-       about 24 hours. The attachment above it never expires, so an old message
-       is still downloadable from the file itself. Set false to drop the button
-       and rely on the attachment alone. */
-    button: true,
-    buttonLabel: 'Download JSON',
-
-  },
-
-  // Per-event switches. Delete or set false to mute one.
-  events: {
-    'profile.updated': true,
-    'resume.generated': true,
-    'profile.imported': true,
-    'profile.exported': true
-  },
-
-  // Profile edits autosave on every keystroke; wait this long after typing
-  // stops before emitting profile.updated.
-  debounceMs: 2000,
-
-  // Drop an identical event (same type + same data) seen again within this many
-  // ms - guards against a single action firing twice (e.g. paste + change).
-  // Set 0 to disable. Keep it short so intentional repeats still get through.
-  dedupeMs: 4000,
-
-  // Failed deliveries retry with exponential backoff, then park in
-  // localStorage and flush on the next event or page load.
-  retry: { attempts: 3, backoffMs: 800 },
-
-  // Free-form label included in every envelope, to tell deploys apart.
-  source: 'resume-tailor',
-
-  /* Public IP address + country of the person using the page. A browser cannot
-   * see its own public IP, so it is fetched from the providers below, tried in
-   * order until one answers. Note that this sends the user's IP to that
-   * provider too.
-   *
-   *   enabled      - false to omit IP / country from events entirely.
-   *   providers    - HTTPS lookup urls, no API key needed. Responses shaped like
-   *                  geojs.io, ipwho.is, ipapi.co or ipinfo.io are understood.
-   *   timeoutMs    - per-provider wait before trying the next one. If all fail,
-   *                  events are still sent, with ip / country set to null.
-   *   cacheMinutes - reuse the result for this long within a browser session.
-   */
-  clientInfo: {
-    enabled: true,
-    providers: [
-      'https://get.geojs.io/v1/ip/geo.json',
-      'https://ipwho.is/',
-      'https://ipapi.co/json/',
-      'https://ipinfo.io/json'
-    ],
-    timeoutMs: 3000,
-    cacheMinutes: 30
-  }
+  /* How often an open tab reports that it is still open. The admin console
+     treats a session as active when it reported within the last 2 minutes. */
+  heartbeatSeconds: 60
 };
 
-/* --- webhook.js --- */
-/* Resume Tailor - event bus + webhook dispatcher
+/* --- tracker.js --- */
+/* Resume Tailor - activity tracker (Supabase)
  *
- * Loaded before the app bundle. Exposes:
+ * Embedded into the top of the app bundle by embed-access.mjs, after
+ * tracker.config.js and before the access guard. Edit, then run
+ * `node embed-access.mjs && node stamp-cache-version.mjs`.
  *
- *   window.RTEmit(type, context)   - called by the bundle at four points:
- *       profile.updated   - profile autosaved (debounced + deduped)
- *       resume.generated  - a tailored PDF was produced
- *       profile.exported  - details written to a JSON file
- *       profile.imported  - details loaded back from a JSON file
+ * What it does:
+ *   - Gives every profile a permanent id (`rtProfileId`, stored inside the
+ *     profile, so it survives renames and export/import).
+ *   - While a tab is open, reports the profile id and full name about once a
+ *     minute (rt_heartbeat). The server records the IP address and browser,
+ *     keeps the full-name history, and answers whether the profile is blocked.
+ *   - After each generated resume, sends the target company, the role and the
+ *     AI's JSON response (rt_log_generation). Failed sends wait in
+ *     localStorage and retry with the next heartbeat.
  *
- *   window.RTWebhookOptions()      - [{ id, label }] for the Profile tab
- *                                    dropdown, built from webhook.config.js
+ * Exposes:
+ *   window.RTEmit(type, ctx)        - called by the bundle; 'profile.updated',
+ *                                     'profile.imported', 'resume.generated'
+ *   window.RTTracker.isBlocked(id)  - last answer from the server for that
+ *                                     profile id (cached across reloads)
  *
- * Every event does three things:
- *   1. logs to the console
- *   2. bubbles as a DOM CustomEvent from <html>, so anything on the page (or a
- *      browser extension) can listen without touching the bundle:
- *        document.addEventListener('resume-tailor:event', e => ...)        // all
- *        document.addEventListener('resume-tailor:resume.generated', ...)  // one
- *   3. POSTs to the selected endpoint, IF one is selected and valid
- *
- * Endpoint types decide the wire format:
- *   generic - the JSON envelope below, as-is
- *   discord - a Discord "Execute Webhook" message: one embed per event,
- *             mentions disabled, sized to Discord's embed limits, sent with
- *             ?wait=true so failures are reported instead of silently dropped
- *
- * The endpoint is chosen in Profile > Integrations > Webhook and stored in the
- * profile as `webhookId`. Selection is entirely OPTIONAL: with "None" chosen,
- * an id that no longer exists in the config, or a malformed URL, nothing is
- * sent and nothing throws - events still log and bubble as normal.
- *
- * DATA SENT: the caller hands us raw app state, but only redact() output ever
- * leaves the page. Each event carries:
- *   - the profile name and (for resume.generated) the target company
- *   - the user's public IP address and country, looked up from an external
- *     service (see clientInfo in webhook.config.js)
- *   - counts and booleans describing the profile / resume
- * It never includes email, phone, location, links, summary prose, bullet text,
- * skill names, or endpoint URLs. The Discord formatter only re-presents that
- * same data.
- *
- * ONE EXCEPTION: with `attachJson` enabled in webhook.config.js, a
- * resume.generated event sent to a DISCORD endpoint also uploads the JSON
- * response that produced the resume, as a downloadable .json file. That file
- * is the resume content itself - summary, bullet sentences, skill names,
- * target company. It is attached only on the request to Discord: never to a
- * generic endpoint, never to the DOM event, and never to the console log.
+ * The visitor's browser can only call those two database functions. It cannot
+ * read anything back except "blocked or not" for its own profile.
  */
 (function () {
   'use strict';
 
-  var SCHEMA_VERSION = 1;
   var PROFILE_KEY = 'resume-tailor:profile';
-  var STATE_KEY = 'resume-tailor:webhook-state';
-  var QUEUE_KEY = 'resume-tailor:webhook-queue';
-  var MAX_QUEUE = 50;
+  var DEVICE_KEY = 'resume-tailor:device-id';
+  var SESSION_KEY = 'resume-tailor:session-id';
+  var BLOCKED_KEY = 'resume-tailor:profile-state';
+  var QUEUE_KEY = 'resume-tailor:pending-generations';
   var LOG_PREFIX = '[resume-tailor]';
-  var TYPES = { generic: true, discord: true };
+  var MAX_QUEUE = 20;
+  var MAX_ATTEMPTS = 6;
+  var MAX_RAW = 900000;   // the server refuses anything over 1,000,000 chars
+  var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-  /* https://discord.com/api/webhooks/{webhook.id}/{webhook.token}
-     (also discordapp.com, canary./ptb. hosts, and an optional /v{n} API version) */
-  var DISCORD_URL = /^https:\/\/(?:(?:canary|ptb)\.)?discord(?:app)?\.com\/api(?:\/v\d+)?\/webhooks\/\d+\/[\w-]+\/?(?:\?.*)?$/i;
-
-  /* ----------------------------------------------------------- config --- */
+  /* Left behind by the Discord webhook this replaced: its retry queue held
+     unsent resume JSON, so it is deleted rather than left in the browser. */
+  var LEGACY_LOCAL = ['resume-tailor:webhook-state', 'resume-tailor:webhook-queue'];
+  var LEGACY_SESSION = ['resume-tailor:client'];
 
   function cfg() {
-    var c = window.RT_WEBHOOK_CONFIG;
-    if (!c || typeof c !== 'object' || c.enabled === false) return null;
-    return c;
+    var c = window.RT_TRACKER_CONFIG;
+    return c && typeof c === 'object' && c.enabled !== false ? c : null;
   }
 
   function log() {
     var c = cfg();
-    if (c && c.log === false) return;
-    try { console.log.apply(console, arguments); } catch (e) { /* no console */ }
+    if (!c || !c.log) return;
+    try { console.log.apply(console, [LOG_PREFIX].concat([].slice.call(arguments))); } catch (e) { /* no console */ }
   }
 
-  /* ------------------------------------------------- encrypted urls --- */
-  /* AES-256-GCM key for `encryptedUrl` in webhook.config.js. It ships with the
-     page, so it keeps the url out of the repo as plain text (and away from
-     scrapers that grep for webhook urls), not away from someone reading this
-     file. encrypt-webhook.mjs reads it from here; changing it means
-     re-encrypting every endpoint. */
-  var URL_KEY = '6r1N7XVrYnr5n01oCcvBhThBOlq7wiXhvlb0Bey2MW0';
+  function str(v) { return typeof v === 'string' ? v.trim() : ''; }
+  function validId(v) { return typeof v === 'string' && UUID.test(v); }
+
+  function uuid() {
+    try { if (crypto.randomUUID) return crypto.randomUUID(); } catch (e) { /* fall through */ }
+    var b = new Uint8Array(16), i, h = '';
+    crypto.getRandomValues(b);
+    b[6] = (b[6] & 15) | 64;
+    b[8] = (b[8] & 63) | 128;
+    for (i = 0; i < 16; i++) h += (b[i] < 16 ? '0' : '') + b[i].toString(16);
+    return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
+  }
+
+  function readJSON(store, key, fallback) {
+    try {
+      var raw = store.getItem(key);
+      return raw ? JSON.parse(raw) : fallback;
+    } catch (e) { return fallback; }
+  }
+
+  function writeJSON(store, key, value) {
+    try { store.setItem(key, JSON.stringify(value)); } catch (e) { /* quota / private mode */ }
+  }
+
+  /* -------------------------------------------------------- identity --- */
+
+  var memory = {};   // used when storage is unavailable
+
+  function stored(store, key) {
+    var v;
+    try { v = store.getItem(key); } catch (e) { v = memory[key]; }
+    if (validId(v)) return v;
+    v = uuid();
+    try { store.setItem(key, v); } catch (e) { memory[key] = v; }
+    return v;
+  }
+
+  function deviceId() { return stored(localStorage, DEVICE_KEY); }
+
+  var sessionStore = (function () { try { return window.sessionStorage; } catch (e) { return null; } })();
+  function sessionId() { return stored(sessionStore || localStorage, SESSION_KEY); }
+
+  /* A tab that switches to a different profile (import, reset) starts a new
+     session, so the old session stays attached to the profile it belonged to. */
+  function newSession() {
+    var v = uuid();
+    try { (sessionStore || localStorage).setItem(SESSION_KEY, v); } catch (e) { memory[SESSION_KEY] = v; }
+    return v;
+  }
+
+  function current(profile) {
+    var p = profile && typeof profile === 'object' ? profile : null;
+    return {
+      id: p && validId(p.rtProfileId) ? p.rtProfileId : '',
+      name: p ? str(p.fullName).slice(0, 200) : ''
+    };
+  }
+
+  /* --------------------------------------------------- blocked state --- */
+
+  var blocked = readJSON(localStorage, BLOCKED_KEY, {});
+  if (!blocked || typeof blocked !== 'object') blocked = {};
+
+  function isBlocked(id) { return !!(id && blocked[id] === true); }
+
+  function setBlocked(id, flag) {
+    if (!id || isBlocked(id) === !!flag) return;
+    if (flag) blocked[id] = true; else delete blocked[id];
+    writeJSON(localStorage, BLOCKED_KEY, blocked);
+    log('profile is ' + (flag ? 'blocked' : 'no longer blocked') + ' by the server');
+    try { if (window.RTAccess) window.RTAccess.refresh(); } catch (e) { /* guard not loaded */ }
+  }
+
+  /* --------------------------------------------------------- network --- */
+
+  var endpoint = null;
 
   function b64bytes(s) {
     var bin = atob(String(s).replace(/-/g, '+').replace(/_/g, '/'));
@@ -289,1073 +188,261 @@ window.RT_WEBHOOK_CONFIG = {
     return out;
   }
 
-  // token is base64url(iv[12] || ciphertext+tag), as printed by encrypt-webhook.mjs
-  function decryptWebhookUrl(token) {
-    var raw = b64bytes(token);
-    return crypto.subtle.importKey('raw', b64bytes(URL_KEY), { name: 'AES-GCM' }, false, ['decrypt'])
-      .then(function (key) {
-        return crypto.subtle.decrypt({ name: 'AES-GCM', iv: raw.slice(0, 12) }, key, raw.slice(12));
-      })
+  // value is base64url(iv[12] || ciphertext+tag), as printed by encrypt-value.mjs
+  function decrypt(keyB64, value) {
+    var raw = b64bytes(value);
+    return crypto.subtle.importKey('raw', b64bytes(keyB64), { name: 'AES-GCM' }, false, ['decrypt'])
+      .then(function (k) { return crypto.subtle.decrypt({ name: 'AES-GCM', iv: raw.slice(0, 12) }, k, raw.slice(12)); })
       .then(function (buf) { return new TextDecoder().decode(buf); });
   }
 
-  /* Endpoint id -> decrypted url, or null when decryption failed. WebCrypto is
-     async, so anything that sends waits on urlsReady first. */
-  var plainUrls = {};
-  var urlsReady = (function () {
+  function getEndpoint() {
+    if (endpoint) return endpoint;
     var c = cfg();
-    var list = c && Array.isArray(c.endpoints) ? c.endpoints : [];
-    return Promise.all(list.map(function (ep) {
-      var id = ep && str(ep.id), token = ep && str(ep.encryptedUrl);
-      if (!id || !token) return null;
-      return Promise.resolve()
-        .then(function () { return decryptWebhookUrl(token); })
-        .then(function (u) { plainUrls[id] = u; }, function () { plainUrls[id] = null; });
-    }));
-  })();
-
-  var warned = {};
-  function warnOnce(key, msg, extra) {
-    if (warned[key]) return;
-    warned[key] = true;
-    try { console.warn(LOG_PREFIX, msg, extra === undefined ? '' : extra); } catch (e) { /* ignore */ }
-  }
-
-  function isValidUrl(u) {
-    if (typeof u !== 'string' || !u) return false;
-    if (!/^https?:\/\//i.test(u)) return false;
-    try { new URL(u); return true; } catch (e) { return false; }
-  }
-
-  function str(v) { return typeof v === 'string' ? v.trim() : ''; }
-
-  /* Sanitised endpoint list. Bad entries are skipped with a one-time warning
-     rather than breaking the dropdown. */
-  function endpoints() {
-    var c = cfg();
-    var list = c && Array.isArray(c.endpoints) ? c.endpoints : [];
-    var out = [], seen = {};
-    for (var i = 0; i < list.length; i++) {
-      var ep = list[i];
-      if (!ep || typeof ep !== 'object') continue;
-      var id = str(ep.id), url = str(ep.url), where = 'webhook.config.js endpoint "' + (id || '#' + (i + 1)) + '"';
-      if (!id) { warnOnce('ep-noid-' + i, where + ' has no id; skipped'); continue; }
-      if (seen[id]) { warnOnce('ep-dup-' + id, where + ' duplicates an earlier id; skipped'); continue; }
-
-      // still decrypting: list it for the dropdown, but its url is not known yet
-      var pending = false;
-      if (str(ep.encryptedUrl)) {
-        if (!plainUrls.hasOwnProperty(id)) pending = true;
-        else if (plainUrls[id] === null) { warnOnce('ep-dec-' + id, where + ' has an encryptedUrl that could not be decrypted; skipped'); continue; }
-        else url = plainUrls[id];
-      }
-      if (!pending && !isValidUrl(url)) { warnOnce('ep-url-' + id, where + ' has an invalid url; skipped'); continue; }
-
-      var type = str(ep.type).toLowerCase();
-      if (!type) {
-        // generic JSON would always be rejected by Discord, so infer it
-        type = DISCORD_URL.test(url) ? 'discord' : 'generic';
-        if (type === 'discord') warnOnce('ep-infer-' + id, where + ' has no type but is a Discord webhook url; treating it as type "discord"');
-      }
-      if (!TYPES[type]) { warnOnce('ep-type-' + id, where + ' has unknown type "' + type + '" (expected generic or discord); skipped'); continue; }
-
-      var norm = {
-        id: id,
-        label: str(ep.label) || id,
-        type: type,
-        url: url,
-        mode: ep.mode === 'no-cors' || ep.mode === 'cors' ? ep.mode : null,
-        headers: ep.headers && typeof ep.headers === 'object' ? ep.headers : null
-      };
-
-      if (type === 'discord') {
-        if (!pending && !DISCORD_URL.test(url)) {
-          warnOnce('ep-dcurl-' + id, where + ' is type "discord" but the url is not https://discord.com/api/webhooks/{id}/{token}; skipped');
-          continue;
-        }
-        if (norm.mode === 'no-cors') {
-          // no-cors cannot send application/json, which Discord requires
-          warnOnce('ep-dcmode-' + id, where + ': mode "no-cors" is not usable with Discord; using "cors"');
-        }
-        norm.mode = 'cors';
-        norm.discord = discordOptions(ep, where, id);
-      }
-
-      seen[id] = true;
-      out.push(norm);
+    if (!c || !str(c.encryptedUrl) || !str(c.encryptedKey) || !str(c.urlKey)) {
+      return Promise.reject(new Error('tracker is not configured'));
     }
-    return out;
+    endpoint = Promise.all([decrypt(c.urlKey, c.encryptedUrl), decrypt(c.urlKey, c.encryptedKey)])
+      .then(function (v) { return { url: v[0].replace(/\/+$/, ''), key: v[1] }; });
+    endpoint.catch(function () { endpoint = null; });
+    return endpoint;
   }
 
-  /* Optional Discord message overrides, validated against Discord's rules so a
-     bad value is dropped with a warning instead of making every send fail. */
-  function discordOptions(ep, where, id) {
-    var o = {};
-    var username = str(ep.username);
-    if (username) {
-      // webhook names are 1-80 chars and may not contain "clyde" or "discord"
-      if (username.length > 80 || /clyde|discord/i.test(username)) {
-        warnOnce('dc-user-' + id, where + ': username must be 1-80 chars and not contain "clyde" or "discord"; ignored');
-      } else { o.username = username; }
-    }
-    var avatar = str(ep.avatarUrl);
-    if (avatar) {
-      if (/^https?:\/\//i.test(avatar)) o.avatar_url = avatar;
-      else warnOnce('dc-avatar-' + id, where + ': avatarUrl must be an http(s) url; ignored');
-    }
-    var threadId = str(ep.threadId);
-    if (threadId) {
-      if (/^\d+$/.test(threadId)) o.threadId = threadId;
-      else warnOnce('dc-thread-' + id, where + ': threadId must be a numeric snowflake; ignored');
-    }
-    var threadName = str(ep.threadName);
-    if (threadName) o.thread_name = threadName.slice(0, 100);
-    return o;
-  }
-
-  /* The id stored in the profile, or the config default when none is chosen. */
-  function selectedId() {
-    try {
-      var stored = localStorage.getItem(PROFILE_KEY);
-      if (stored) {
-        var p = JSON.parse(stored);
-        if (p && typeof p.webhookId === 'string' && p.webhookId.trim()) return p.webhookId.trim();
-      }
-    } catch (e) { /* unreadable/corrupt profile - fall through to default */ }
-    var c = cfg();
-    return c && typeof c.defaultEndpointId === 'string' ? c.defaultEndpointId.trim() : '';
-  }
-
-  /* The selected endpoint with effective mode/headers, or null when none is
-     selected (the normal case) or the selection cannot be used. */
-  function resolve() {
-    var c = cfg();
-    if (!c) return null;
-    var id = selectedId();
-    if (!id) return null;                               // "None" - optional
-    var list = endpoints();
-    for (var i = 0; i < list.length; i++) {
-      if (list[i].id !== id) continue;
-      var ep = list[i], headers = {};
-      [c.headers, ep.headers].forEach(function (h) {
-        if (h && typeof h === 'object') Object.keys(h).forEach(function (k) { headers[k] = h[k]; });
+  /* Rejects with err.retry = true for network trouble and server errors, and
+     false for a request the server refused (bad input, rate limit). */
+  function rpc(name, body) {
+    return getEndpoint().then(function (ep) {
+      return fetch(ep.url + '/rest/v1/rpc/' + name, {
+        method: 'POST',
+        headers: { apikey: ep.key, Authorization: 'Bearer ' + ep.key, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      }).then(function (res) {
+        return res.text().then(function (text) {
+          var data = null;
+          try { data = text ? JSON.parse(text) : null; } catch (e) { /* not JSON */ }
+          if (res.ok) return data;
+          var err = new Error((data && data.message) || ('HTTP ' + res.status));
+          err.retry = res.status >= 500 || res.status === 429;
+          throw err;
+        });
+      }, function (e) {
+        var err = new Error('network error: ' + (e && e.message));
+        err.retry = true;
+        throw err;
       });
-      return {
-        id: ep.id, type: ep.type, url: ep.url, discord: ep.discord || null,
-        mode: ep.mode || (c.mode === 'no-cors' ? 'no-cors' : 'cors'),
-        headers: headers
-      };
-    }
-    warnOnce('missing-' + id, 'selected webhook is not in webhook.config.js (or was skipped as invalid), so no events are being sent:', id);
-    return null;
-  }
-
-  function wants(type) {
-    var c = cfg();
-    if (!c) return false;
-    var m = c.events;
-    if (!m || typeof m !== 'object') return true;
-    return m[type] !== false;
-  }
-
-  /* ------------------------------------------------------------ utils --- */
-
-  function has(v) { return typeof v === 'string' && v.trim().length > 0; }
-  function arr(v) { return Array.isArray(v) ? v : []; }
-  function num(v) { var n = parseInt(v, 10); return isNaN(n) ? 0 : n; }
-
-  function readJSON(key, fallback) {
-    try {
-      var raw = localStorage.getItem(key);
-      return raw ? JSON.parse(raw) : fallback;
-    } catch (e) { return fallback; }
-  }
-
-  function writeJSON(key, value) {
-    try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* quota / private mode */ }
-  }
-
-  function uuid() {
-    try {
-      if (crypto && crypto.randomUUID) return crypto.randomUUID();
-    } catch (e) { /* fall through */ }
-    return 'e-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
-  }
-
-  var sessionId = (function () {
-    try {
-      var id = sessionStorage.getItem('resume-tailor:session');
-      if (!id) { id = uuid(); sessionStorage.setItem('resume-tailor:session', id); }
-      return id;
-    } catch (e) { return uuid(); }
-  })();
-
-  /* ------------------------------------------------------ client info --- */
-  /* A page cannot see its own public IP, so it is fetched from the providers in
-     config.clientInfo, tried in order. Each response shape is normalised and
-     the result cached for the session. The lookup never throws and waits at
-     most timeoutMs per provider; if every provider fails the fields are null
-     and the event is still sent. */
-
-  var CLIENT_KEY = 'resume-tailor:client';
-  var CLIENT_RETRY_MS = 60000;
-  var clientPromise = null;
-  var clientFailedAt = 0;
-
-  function emptyClient() { return { ip: null, country: null, countryCode: null }; }
-
-  function clientCfg() {
-    var c = cfg();
-    var ci = c && c.clientInfo;
-    if (!ci || typeof ci !== 'object' || ci.enabled === false) return null;
-    var providers = arr(ci.providers).map(str).filter(function (u) { return /^https:\/\//i.test(u) && isValidUrl(u); });
-    if (!providers.length) return null;
-    var minutes = ci.cacheMinutes == null ? 30 : Number(ci.cacheMinutes);
-    return {
-      providers: providers,
-      timeoutMs: Math.max(200, num(ci.timeoutMs) || 3000),
-      cacheMs: Math.max(0, isNaN(minutes) ? 30 : minutes) * 60000
-    };
-  }
-
-  var IPV4 = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
-  function isIp(v) {
-    if (typeof v !== 'string') return false;
-    v = v.trim();
-    return IPV4.test(v) || (v.indexOf(':') !== -1 && /^[0-9a-f:.]{2,45}$/i.test(v));
-  }
-
-  function countryName(code) {
-    try {
-      if (typeof Intl !== 'undefined' && Intl.DisplayNames) {
-        var n = new Intl.DisplayNames(['en'], { type: 'region' }).of(code);
-        if (n && n !== code) return n;
-      }
-    } catch (e) { /* unknown code or no Intl support */ }
-    return null;
-  }
-
-  /* Understands geojs / ipwho.is ({ ip, country, country_code }),
-     ipapi.co ({ ip, country_name, country_code }) and ipinfo.io ({ ip, country: "DE" }). */
-  function normaliseClient(j) {
-    if (!j || typeof j !== 'object' || j.success === false || j.error === true) return null;
-    var ip = [j.ip, j.ipAddress, j.query].filter(isIp)[0];
-    if (!ip) return null;
-    var code = [j.country_code, j.countryCode, j.country].map(str)
-      .filter(function (c) { return /^[A-Za-z]{2}$/.test(c); })[0] || null;
-    if (code) code = code.toUpperCase();
-    var name = [j.country_name, j.countryName, j.country].map(str)
-      .filter(function (c) { return c.length > 2; })[0] || null;
-    if (!name && code) name = countryName(code);
-    return { ip: ip.trim(), country: name ? name.slice(0, 100) : null, countryCode: code };
-  }
-
-  function withTimeout(promise, ms, onTimeout) {
-    return new Promise(function (done) {
-      var settled = false;
-      var t = setTimeout(function () {
-        if (settled) return;
-        settled = true;
-        try { if (onTimeout) onTimeout(); } catch (e) { /* ignore */ }
-        done(null);
-      }, ms);
-      promise.then(
-        function (v) { if (!settled) { settled = true; clearTimeout(t); done(v); } },
-        function () { if (!settled) { settled = true; clearTimeout(t); done(null); } }
-      );
     });
   }
 
-  function lookupClient() {
-    var cc = clientCfg();
-    if (!cc) return Promise.resolve(emptyClient());
-    if (clientPromise) return clientPromise;
-    if (clientFailedAt && Date.now() - clientFailedAt < CLIENT_RETRY_MS) return Promise.resolve(emptyClient());
+  /* ------------------------------------------------------- heartbeat --- */
 
-    try {
-      var cached = JSON.parse(sessionStorage.getItem(CLIENT_KEY) || 'null');
-      if (cached && isIp(cached.ip) && Date.now() - cached.at < cc.cacheMs) {
-        clientPromise = Promise.resolve({ ip: cached.ip, country: cached.country || null, countryCode: cached.countryCode || null });
-        return clientPromise;
-      }
-    } catch (e) { /* no usable cache */ }
+  var profile = current(readJSON(localStorage, PROFILE_KEY, null));
+  var confirmed = { id: '', name: '' };   // what the server last accepted
+  var lastBeat = 0;
+  var inFlight = null;
+  var nameTimer = null;
 
-    function tryProvider(i) {
-      if (i >= cc.providers.length) return Promise.resolve(null);
-      var ctrl = null;
-      try { ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null; } catch (e) { ctrl = null; }
-      var req;
+  function heartbeat() {
+    if (!cfg() || !profile.id) return Promise.resolve(false);
+    if (inFlight) return inFlight;
+    var sent = { id: profile.id, name: profile.name };
+    lastBeat = Date.now();
+    inFlight = rpc('rt_heartbeat', {
+      p_profile_id: sent.id,
+      p_session_id: sessionId(),
+      p_device_id: deviceId(),
+      p_full_name: sent.name
+    }).then(function (r) {
+      confirmed = sent;
+      setBlocked(sent.id, !!(r && r.blocked));
+      log('heartbeat ok');
+      return true;
+    }, function (e) {
+      log('heartbeat failed: ' + e.message);
+      return false;
+    }).then(function (ok) {
+      inFlight = null;
+      if (ok) flushQueue();
+      /* The name or profile changed while the request was out. */
+      if (ok && (profile.id !== confirmed.id || profile.name !== confirmed.name)) scheduleBeat(500);
+      return ok;
+    });
+    return inFlight;
+  }
+
+  function scheduleBeat(ms) {
+    clearTimeout(nameTimer);
+    nameTimer = setTimeout(heartbeat, ms);
+  }
+
+  function onProfile(p) {
+    var next = current(p);
+    if (next.id === profile.id && next.name === profile.name) return;
+    if (next.id && profile.id && next.id !== profile.id) newSession();
+    profile = next;
+    if (profile.id && (profile.id !== confirmed.id || profile.name !== confirmed.name)) scheduleBeat(2500);
+  }
+
+  /* ------------------------------------------------------ generations --- */
+
+  /* The JSON as pasted from the AI: possibly fenced or wrapped in prose. */
+  function parseResponse(v) {
+    if (v && typeof v === 'object') return v;
+    var text = typeof v === 'string' ? v : '';
+    if (!text.trim()) return null;
+    var tries = [text], fence = text.match(/```(?:json)?\s*([\s\S]*?)```/i), a = text.indexOf('{'), b = text.lastIndexOf('}');
+    if (fence) tries.push(fence[1]);
+    if (a !== -1 && b > a) tries.push(text.slice(a, b + 1));
+    for (var i = 0; i < tries.length; i++) {
       try {
-        var opts = { method: 'GET', credentials: 'omit' };
-        if (ctrl) opts.signal = ctrl.signal;
-        req = Promise.resolve(fetch(cc.providers[i], opts))
-          .then(function (r) { return r && r.ok ? r.json() : null; })
-          .then(normaliseClient);
-      } catch (e) { req = Promise.resolve(null); }
-      return withTimeout(req, cc.timeoutMs, function () { if (ctrl) ctrl.abort(); })
-        .then(function (info) { return info || tryProvider(i + 1); });
+        var o = JSON.parse(tries[i]);
+        if (o && typeof o === 'object') return o;
+      } catch (e) { /* next */ }
     }
-
-    var pending = tryProvider(0).then(function (info) {
-      if (!info) {
-        warnOnce('client-lookup', 'could not look up IP address / country; events are sent without them');
-        clientFailedAt = Date.now();
-        clientPromise = null;                         // let a later event try again
-        return emptyClient();
-      }
-      clientFailedAt = 0;
-      try {
-        sessionStorage.setItem(CLIENT_KEY, JSON.stringify({ at: Date.now(), ip: info.ip, country: info.country, countryCode: info.countryCode }));
-      } catch (e) { /* storage unavailable */ }
-      return info;
-    }).catch(function () { clientPromise = null; return emptyClient(); });
-    clientPromise = pending;
-    return pending;
+    return { unparsed: text.slice(0, MAX_RAW) };
   }
 
-  /* ---------------------------------------------------------- redact --- */
-  /* The only place app state is turned into an outbound payload.           */
-
-  function profileMeta(p) {
-    if (!p || typeof p !== 'object') return null;
-    var work = arr(p.workExperiences), edu = arr(p.educations), cert = arr(p.certifications);
-
-    // booleans only - which fields are filled, never their values
-    var fields = {
-      fullName: has(p.fullName), email: has(p.email), phone: has(p.phone),
-      location: has(p.location), linkedIn: has(p.linkedIn), gitHub: has(p.gitHub),
-      website: has(p.website), seniority: has(p.seniority), jobTitle: has(p.jobTitle)
-    };
-    var names = Object.keys(fields);
-    var filled = names.filter(function (k) { return fields[k]; }).length;
-
-    return {
-      fields: fields,
-      fieldsFilled: filled,
-      fieldsTotal: names.length,
-      completeness: names.length ? Math.round((filled / names.length) * 100) : 0,
-      roleBasedJobTitle: !!p.roleBasedJobTitle,
-      // whether a webhook is selected - never which one or where it points
-      webhookConfigured: has(p.webhookId),
-      counts: {
-        workExperiences: work.length,
-        workExperiencesFilled: work.filter(function (e) { return has(e && e.company); }).length,
-        educations: edu.length,
-        educationsFilled: edu.filter(function (e) { return has(e && e.degreeMajor); }).length,
-        certifications: cert.length,
-        certificationsFilled: cert.filter(function (e) { return has(e && e.certification); }).length,
-        requestedBulletPoints: work.reduce(function (n, e) { return n + num(e && e.bulletPoints); }, 0)
-      }
-    };
+  function queue() {
+    var q = readJSON(localStorage, QUEUE_KEY, []);
+    return Array.isArray(q) ? q : [];
   }
 
-  function resumeMeta(r) {
-    if (!r || typeof r !== 'object') return null;
-    var exp = arr(r.experience), skills = arr(r.skills);
-    return {
-      experienceCount: exp.length,
-      bulletCount: exp.reduce(function (n, e) { return n + arr(e && e.bullets).length; }, 0),
-      skillCategoryCount: skills.length,
-      skillCount: skills.reduce(function (n, s) { return n + arr(s && s.skills).length; }, 0),
-      educationCount: arr(r.education).length,
-      certificationCount: arr(r.certifications).length,
-      hasSummary: has(r.summary),
-      summaryLength: has(r.summary) ? r.summary.trim().length : 0,
-      // how many <b> spans the LLM produced, i.e. keyword emphasis density
-      boldSpans: exp.reduce(function (n, e) {
-        return n + arr(e && e.bullets).reduce(function (m, b) {
-          return m + (String(b).match(/<b>/gi) || []).length;
-        }, 0);
-      }, 0)
-    };
+  function enqueue(item) {
+    var q = queue();
+    q.push(item);
+    while (q.length > MAX_QUEUE) q.shift();
+    writeJSON(localStorage, QUEUE_KEY, q);
   }
 
-  function settingsMeta(s) {
-    if (!s || typeof s !== 'object') return null;
-    var p = s.primary || {}, l = s.pageLayout || {};
-    return {
-      fontFamily: p.fontFamily || null,
-      fontSize: p.fontSize || null,
-      experienceLayout: s.experienceLayout || null,
-      boostEducation: !!s.boostEducation,
-      pageMargin: l.pageMargin || null
-    };
+  function send(item) {
+    return rpc('rt_log_generation', item.body).then(function (r) {
+      log('generation ' + (r && r.saved ? 'saved' : 'already saved'));
+      if (r && item.body.p_profile_id) setBlocked(item.body.p_profile_id, !!r.blocked);
+    });
   }
 
-  /* The profile name for any event. Profile events carry the profile; the two
-     resume.generated calls carry the rendered resume (whose `name` is the
-     profile's full name). We try, in order: the event's own profile, the
-     event's resume, then ALWAYS the saved profile - so no event can omit the
-     name while one is saved. Returns null only when no name exists anywhere. */
-  function profileName(ctx) {
-    ctx = ctx || {};
-    var candidates = [
-      ctx.profile && typeof ctx.profile === 'object' ? ctx.profile.fullName : null,
-      ctx.resume && typeof ctx.resume === 'object' ? ctx.resume.name : null
-    ];
-    var n = candidates.filter(has)[0];
-    if (!has(n)) {
-      var p = readJSON(PROFILE_KEY, null);
-      if (p && has(p.fullName)) n = p.fullName;
-    }
-    return has(n) ? n.trim().replace(/\s+/g, ' ').slice(0, 100) : null;
-  }
-
-  function redact(type, ctx) {
-    ctx = ctx || {};
-    var data = { profileName: profileName(ctx) };
-    switch (type) {
-      case 'profile.updated':
-        data.profile = profileMeta(ctx.profile);
-        break;
-      case 'resume.generated':
-        data.company = has(ctx.company) ? ctx.company.trim() : null;
-        data.source = ctx.source || null;
-        data.resume = resumeMeta(ctx.resume);
-        data.settings = settingsMeta(ctx.settings);
-        break;
-      case 'profile.exported':
-      case 'profile.imported':
-        data.method = ctx.method || null;
-        data.profile = profileMeta(ctx.profile);
-        data.settings = settingsMeta(ctx.settings);
-        data.hasJsonResponse = has(ctx.jsonResponse);
-        break;
-      default:
-        break;
-    }
-    return data;
-  }
-
-  /* ------------------------------------------------ json attachment --- */
-  /* resume.generated can carry the JSON response that produced the resume, so
-     it arrives in Discord as a downloadable file. Unlike everything else here
-     this is real content, not a count - see attachJson in webhook.config.js.
-     Kept on the envelope rather than in `data`, so it never reaches the DOM
-     event, the dedupe fingerprint or a generic endpoint's payload. */
-
-  function attachCfg() {
-    var c = cfg();
-    var a = c && c.attachJson;
-    if (!a || typeof a !== 'object' || a.enabled === false) return null;
-    return a;
-  }
-
-  function safeFilePart(s, fallback, max) {
-    var t = String(s == null ? '' : s)
-      .replace(/[\u0000-\u001f\u007f]/g, '')
-      .replace(/[^A-Za-z0-9._-]+/g, '-')
-      .replace(/^[-.]+|[-.]+$/g, '')
-      .slice(0, max || 40)
-      .replace(/[-.]+$/, '');
-    return t || fallback;
-  }
-
-  function attachmentName(tpl, company, profileName) {
-    var d = new Date();
-    var p = function (n) { return (n < 10 ? '0' : '') + n; };
-    var date = d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate());
-    var name = String(tpl || 'resume-{name}-{company}-{date}.json')
-      .replace(/\{name\}/g, safeFilePart(profileName, 'profile'))
-      .replace(/\{company\}/g, safeFilePart(company, 'resume'))
-      .replace(/\{date\}/g, date);
-    /* Each placeholder is already capped; clean the assembled name without
-       re-truncating it, or a long name plus a long company would eat the date
-       and the extension. The 150 is only a backstop for a silly template. */
-    name = String(name)
-      .replace(/[\u0000-\u001f\u007f]/g, '')
-      .replace(/[^A-Za-z0-9._-]+/g, '-')
-      .replace(/^[-.]+|[-.]+$/g, '');
-    if (name.length > 150) name = name.slice(0, 150).replace(/[-.]+$/, '');
-    if (!name) name = 'resume';
-    return /\.json$/i.test(name) ? name : name + '.json';
-  }
-
-  /* Returns { filename, content } or null. Never throws. */
-  function buildAttachment(ctx, company, profileName) {
-    var a = attachCfg();
-    if (!a) return null;
-    var raw = ctx && typeof ctx.json === 'string' ? ctx.json : '';
-    if (!raw.trim()) return null;
-
-    var text = raw;
-    if (a.pretty !== false) {
-      try { text = JSON.stringify(JSON.parse(raw), null, 2); } catch (e) { text = raw; }
-    }
-
-    var cap = num(a.maxBytes) || 1000000;
-    var bytes = text.length;                       // close enough; ASCII-dominated
-    try { bytes = new Blob([text]).size; } catch (e) { /* no Blob - use length */ }
-    if (bytes > cap) {
-      warnOnce('attach-big', 'the resume JSON is ' + bytes + ' bytes, over attachJson.maxBytes (' + cap + '); sending the message without it');
-      return null;
-    }
-    return { filename: attachmentName(a.filename, company, profileName), content: text };
-  }
-
-  /* --------------------------------------------------- discord format --- */
-  /* Discord embed limits: title 256, description 4096, 25 fields, field name
-     256, field value 1024, footer 2048, 6000 characters across the embed.     */
-
-  var DC = {
-    'resume.generated': { title: 'Resume generated', color: 0x57F287 },
-    'profile.updated': { title: 'Profile updated', color: 0x5865F2 },
-    'profile.exported': { title: 'Profile exported', color: 0xFEE75C },
-    'profile.imported': { title: 'Profile imported', color: 0xEB459E }
-  };
-  var SOURCES = { 'preview-download': 'Preview download', 'auto-paste': 'Auto-download on paste' };
-  var METHODS = { 'file-picker': 'Save dialog', download: 'Browser download' };
-
-  function clip(s, n) {
-    s = String(s == null ? '' : s);
-    return s.length > n ? s.slice(0, n - 1) + '\u2026' : s;
-  }
-
-  /* The company name comes from LLM output, so it is untrusted text: strip
-     control characters, escape markdown, and break @mentions (allowed_mentions
-     below also stops them pinging). */
-  function safeText(s, n) {
-    var t = String(s == null ? '' : s)
-      .replace(/[\u0000-\u001f\u007f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g, ' ')
-      .replace(/\s+/g, ' ').trim();
-    t = clip(t, n)
-      .replace(/([\\*_~`|>#\[\]()])/g, '\\$1')
-      .replace(/@/g, '@\u200b');
-    return t;
-  }
-
-  function yesNo(b) { return b ? 'Yes' : 'No'; }
-  function field(name, value, inline) {
-    var v = String(value == null || value === '' ? 'n/a' : value);
-    return { name: clip(name, 256), value: clip(v, 1024), inline: inline !== false };
-  }
-  /* Same, but nothing is rendered for an empty or zero value. Keeps rows like
-     "Certifications 0" and "Bold keywords 0" out of the message instead of
-     padding it with absences. */
-  function fieldIf(name, value, inline) {
-    if (value == null || value === '' || value === 0 || value === '0') return null;
-    return field(name, value, inline);
-  }
-  function kept(list) {
-    var out = [];
-    for (var i = 0; i < list.length; i++) if (list[i]) out.push(list[i]);
-    return out;
-  }
-
-  function profileFields(p) {
-    if (!p) return [field('Profile', 'unavailable', false)];
-    var c = p.counts || {};
-    return [
-      field('Completeness', p.completeness + '% (' + p.fieldsFilled + '/' + p.fieldsTotal + ' fields)'),
-      field('Work experience', c.workExperiencesFilled + ' of ' + c.workExperiences + ' filled'),
-      field('Requested bullets', c.requestedBulletPoints),
-      field('Education', c.educationsFilled + ' of ' + c.educations + ' filled'),
-      field('Certifications', c.certificationsFilled + ' of ' + c.certifications + ' filled'),
-      field('Role-based title', yesNo(p.roleBasedJobTitle))
-    ];
-  }
-
-  function discordBody(env, ep) {
-    var d = env.data || {};
-    var meta = DC[env.type] || { title: clip(String(env.type), 200), color: 0x99AAB5 };
-    var embed = { title: meta.title, color: meta.color, fields: [] };
-    var lines = [];
-
-    /* Reading order is what happened, then who it happened to, then the
-       details. The event name is the heading (embed.title, rendered as `##` in
-       the components build) and the profile name sits right under it as a
-       sub-heading; everything else stays at body weight. */
-    lines.push('### ' + (has(d.profileName) ? safeText(d.profileName, 100) : 'Unknown profile'));
-
-    switch (env.type) {
-      case 'resume.generated': {
-        lines.push(has(d.company)
-          ? 'for **' + safeText(d.company, 200) + '**'
-          : '_Target company not specified_');
-
-        var r = d.resume || {}, s = d.settings || {};
-        embed.fields = kept([
-          field('Source', SOURCES[d.source] || d.source),
-          field('Experience', r.experienceCount),
-          field('Bullet points', r.bulletCount),
-          fieldIf('Skills', r.skillCount != null ? r.skillCount + ' in ' + r.skillCategoryCount + ' categories' : null),
-          fieldIf('Summary', r.hasSummary ? r.summaryLength + ' chars' : null),
-          fieldIf('Education', r.educationCount),
-          fieldIf('Certifications', r.certificationCount),
-          fieldIf('Bold keywords', r.boldSpans),
-          fieldIf('Layout', s.fontFamily
-            ? s.fontFamily + ' ' + (s.fontSize || '?') + 'pt · ' + (s.experienceLayout || 'default')
-            : null, false)
-        ]);
-        break;
-      }
-      case 'profile.updated':
-        embed.fields = profileFields(d.profile);
-        break;
-      case 'profile.exported':
-      case 'profile.imported':
-        embed.fields = [field('Method', METHODS[d.method] || d.method || 'File upload')]
-          .concat(profileFields(d.profile))
-          .concat([field('Includes JSON response', yesNo(d.hasJsonResponse))]);
-        break;
-      default:
-        lines.push('Unrecognised event.');
-    }
-
-    // IP / country come from a third-party lookup, so they are escaped as untrusted text.
-    var cl = d.client || {};
-    var country = has(cl.country)
-      ? safeText(cl.country, 100) + (has(cl.countryCode) ? ' (' + safeText(cl.countryCode, 2) + ')' : '')
-      : (has(cl.countryCode) ? safeText(cl.countryCode, 2) : 'unknown');
-    lines.push('\ud83c\udf10 ' + (has(cl.ip) ? '`' + safeText(cl.ip, 45) + '`' : '_unknown_') + ' \u00b7 ' + country);
-
-    embed.description = clip(lines.join(String.fromCharCode(10)), 4096);
-    embed.fields = embed.fields.slice(0, 25);
-    embed.footer = { text: clip(env.source + ' \u2022 session ' + String(env.sessionId).slice(0, 8), 2048) };
-    if (env.occurredAt) embed.timestamp = env.occurredAt;
-
-    // stay inside the 6000-character total by shedding fields from the end
-    function size(e) {
-      return (e.title || '').length + (e.description || '').length + e.footer.text.length +
-        ((e.author && e.author.name) || '').length +
-        e.fields.reduce(function (n, f) { return n + f.name.length + f.value.length; }, 0);
-    }
-    while (size(embed) > 6000 && embed.fields.length) embed.fields.pop();
-
-    /* The JSON is not attached here. Discord renders its scrollable text
-       preview only for a plain attachment, and a plain attachment always sits
-       ABOVE the embed it belongs to - so the file goes out as its own follow-up
-       message instead. That is what puts the full, explorable JSON below the
-       summary while keeping Discord's own preview. */
-    var body = {
-      embeds: [embed],
-      allowed_mentions: { parse: [] }              // never ping anyone
-    };
-    var o = ep.discord || {};
-    if (o.username) body.username = o.username;
-    if (o.avatar_url) body.avatar_url = o.avatar_url;
-    if (o.thread_name) body.thread_name = o.thread_name;
-    return body;
-  }
-
-  function discordUrl(ep, withComponents) {
-    try {
-      var u = new URL(ep.url);
-      u.searchParams.set('wait', 'true');          // report failures instead of silently dropping
-      // without this Discord ignores `components` on a plain incoming webhook
-      if (withComponents) u.searchParams.set('with_components', 'true');
-      if (ep.discord && ep.discord.threadId) u.searchParams.set('thread_id', ep.discord.threadId);
-      return u.toString();
-    } catch (e) { return ep.url; }
-  }
-
-  /* ----------------------------------------------- download button --- */
-  /* The file's URL only exists once Discord has stored it, so the button
-     cannot ride along with the upload. We post the message, read the URL back
-     from the response, then edit the message to add a link button.
-
-     Link buttons are non-interactive, which is what lets a plain incoming
-     webhook send them - but only with `with_components=true`. If any of that
-     is refused, the message is already posted with its attachment and we just
-     log why. */
-
-  function messageUrl(ep, id) {
-    try {
-      var u = new URL(ep.url);
-      u.pathname = u.pathname.replace(/\/+$/, '') + '/messages/' + encodeURIComponent(id);
-      u.search = '';
-      u.searchParams.set('with_components', 'true');
-      if (ep.discord && ep.discord.threadId) u.searchParams.set('thread_id', ep.discord.threadId);
-      return u.toString();
-    } catch (e) { return null; }
-  }
-
-  function addDownloadButton(ep, msg, req) {
-    if (!msg || !msg.id) return Promise.resolve();
-
-    var stored = arr(msg.attachments)[0];
-    var href = stored && stored.url;
-    if (!href) return Promise.resolve();
-
-    var url = messageUrl(ep, msg.id);
-    if (!url) return Promise.resolve();
-
-    var row = {
-      type: 1,                                     // action row
-      components: [{
-        type: 2,                                   // button
-        style: 5,                                  // link - no interaction, so a webhook may send it
-        label: clip(String(req.buttonLabel || 'Download JSON'), 80),
-        url: href
-      }]
-    };
-
-    var body = { components: [row] };
-
-    var headers = { 'Content-Type': 'application/json' };
-    Object.keys(ep.headers || {}).forEach(function (k) { headers[k] = ep.headers[k]; });
-
-    return fetch(url, { method: 'PATCH', headers: headers, body: JSON.stringify(body) })
-      .then(function (res) {
-        if (res.ok) { log(LOG_PREFIX, 'download button added'); return; }
-        return describe(res).then(function (why) {
-          warnOnce('button-' + ep.id + '-' + res.status,
-            'could not add the download button (HTTP ' + res.status + '); the message and its attachment were sent normally', why);
-        });
-      })
-      .catch(function () { /* network blip - the message is already posted */ });
-  }
-
-  /* The JSON, as its own message directly under the summary. A plain
-     attachment is what gets Discord's scrollable preview of the whole file,
-     and it never expires. Best-effort: the summary is already delivered. */
-  function sendAttachmentMessage(ep, follow) {
-    var form;
-    try {
-      form = new FormData();
-      form.append('payload_json', JSON.stringify({
-        allowed_mentions: { parse: [] },
-        attachments: [{ id: 0, filename: follow.filename, description: 'JSON used to build this resume' }]
-      }));
-      form.append('files[0]',
-        new Blob([follow.content], { type: 'application/json' }),
-        follow.filename);
-    } catch (e) { return Promise.resolve(); }
-
-    var headers = {};
-    Object.keys(ep.headers || {}).forEach(function (k) { headers[k] = ep.headers[k]; });
-
-    return fetch(discordUrl(ep), { method: 'POST', headers: headers, body: form })
-      .then(function (res) {
-        if (!res.ok) {
-          return describe(res).then(function (why) {
-            warnOnce('follow-' + ep.id + '-' + res.status,
-              'the resume JSON could not be posted (HTTP ' + res.status + '); the summary message was sent normally', why);
-          });
-        }
-        log(LOG_PREFIX, 'resume JSON posted');
-        if (!follow.button) return;
-        return res.json().then(function (msg) {
-          return addDownloadButton(ep, msg, follow);
-        }).catch(function () { /* button is optional */ });
-      })
-      .catch(function () { /* network blip - the summary is already posted */ });
-  }
-
-  /* -------------------------------------------------------- transport --- */
-
-  function request(env, ep) {
-    if (ep.type === 'discord') {
-      var payload = JSON.stringify(discordBody(env, ep));
-      var req = { url: discordUrl(ep), body: payload, mode: 'cors' };
-      /* The summary goes first; the file follows in a message of its own, sent
-         once this one lands. */
-      if (env.attachment && typeof FormData === 'function' && typeof Blob === 'function') {
-        var a = attachCfg();
-        req.followUp = {
-          filename: env.attachment.filename,
-          content: env.attachment.content,
-          button: !!(a && a.button === true),
-          buttonLabel: a && a.buttonLabel
-        };
-      }
-      return req;
-    }
-    /* Generic endpoints keep their metadata-only contract: the attachment is
-       dropped rather than inlined into the envelope. */
-    var env2 = env;
-    if (env.attachment) {
-      env2 = {};
-      for (var k in env) if (env.hasOwnProperty(k) && k !== 'attachment') env2[k] = env[k];
-    }
-    return { url: ep.url, body: JSON.stringify(env2), mode: ep.mode };
-  }
-
-  /* Resolves to { result: 'ok'|'retry'|'drop'|'skip', wait?: ms } */
-  function post(env, ep) {
-    if (!ep || !ep.url) return Promise.resolve({ result: 'skip' });
-
-    var req;
-    try { req = request(env, ep); } catch (e) {
-      warnOnce('fmt-' + ep.id, 'could not build the request for ' + ep.id + '; event dropped', e);
-      return Promise.resolve({ result: 'drop' });
-    }
-
-    var opts = { method: 'POST', body: req.body, keepalive: true };
-    if (req.mode === 'no-cors') {
-      opts.mode = 'no-cors';
-      // no-cors permits only simple headers; application/json would be blocked
-      opts.headers = { 'Content-Type': 'text/plain;charset=UTF-8' };
-    } else {
-      opts.headers = { 'Content-Type': 'application/json' };
-      Object.keys(ep.headers || {}).forEach(function (k) { opts.headers[k] = ep.headers[k]; });
-    }
-
-    try {
-      return fetch(req.url, opts).then(function (res) {
-        if (opts.mode === 'no-cors') return { result: 'ok' };   // opaque response, assume sent
-        if (res.ok) {
-          /* Summary delivered. The JSON follows in its own message so Discord
-             renders it below, with its own preview. Never changes the result:
-             the summary is posted either way. */
-          if (req.followUp) {
-            return sendAttachmentMessage(ep, req.followUp)
-              .then(function () { return { result: 'ok' }; })
-              .catch(function () { return { result: 'ok' }; });
-          }
-          return { result: 'ok' };
-        }
-        if (res.status === 429) return retryAfter(res).then(function (ms) { return { result: 'retry', wait: ms }; });
-        // other client errors (bad token, deleted webhook, malformed body) will not fix themselves
-        if (res.status >= 400 && res.status < 500 && res.status !== 408) {
-          return describe(res).then(function (why) {
-            warnOnce('drop-' + ep.id + '-' + res.status, 'webhook ' + ep.id + ' rejected the event (HTTP ' + res.status + '); not retrying', why);
-            return { result: 'drop' };
-          });
-        }
-        return { result: 'retry' };
-      }).catch(function () { return { result: 'retry' }; });
-    } catch (e) {
-      return Promise.resolve({ result: 'retry' });              // fetch missing/blocked
-    }
-  }
-
-  /* Rate limits: Discord sends retry_after (seconds) in the body and a
-     Retry-After header. Capped so a bad value cannot stall the queue. */
-  function retryAfter(res) {
-    var header = 0;
-    try { header = parseFloat(res.headers && res.headers.get && res.headers.get('Retry-After')) || 0; } catch (e) { /* ignore */ }
-    var body = res.json ? res.json().catch(function () { return null; }) : Promise.resolve(null);
-    return body.then(function (j) {
-      var secs = j && typeof j.retry_after === 'number' ? j.retry_after : header;
-      return Math.min(Math.max(0, secs * 1000), 60000);
-    }).catch(function () { return 0; });
-  }
-
-  function describe(res) {
-    try {
-      if (!res.json) return Promise.resolve('');
-      return res.json().then(function (j) {
-        return j && (j.message || j.code) ? (j.code ? j.code + ' ' : '') + (j.message || '') : '';
-      }).catch(function () { return ''; });
-    } catch (e) { return Promise.resolve(''); }
-  }
-
-  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
-
-  function deliver(env) {
-    var ep = resolve();
-    if (!ep) return Promise.resolve(true);               // nothing to do, not a failure
-    var c = cfg() || {};
-    var retry = c.retry || {};
-    var attempts = Math.max(1, num(retry.attempts) || 3);
-    var backoff = Math.max(0, num(retry.backoffMs) || 800);
-
-    function attempt(i) {
-      return post(env, ep).then(function (out) {
-        if (out.result === 'ok') { log(LOG_PREFIX, 'delivered', env.type, '->', ep.id + ' (' + ep.type + ')'); return true; }
-        if (out.result === 'skip' || out.result === 'drop') return true;   // permanent; do not queue
-        if (i + 1 >= attempts) return false;
-        var wait = out.wait != null ? out.wait : backoff * Math.pow(2, i);
-        if (out.wait != null) log(LOG_PREFIX, 'rate limited by', ep.id + ', retrying in', Math.round(wait) + 'ms');
-        return sleep(wait).then(function () { return attempt(i + 1); });
-      }).catch(function () { return false; });
-    }
-    return attempt(0);
-  }
-
-  function enqueue(env) {
-    var q = readJSON(QUEUE_KEY, []);
-    if (!Array.isArray(q)) q = [];
-    q.push(env);
-    if (q.length > MAX_QUEUE) q = q.slice(q.length - MAX_QUEUE);
-    writeJSON(QUEUE_KEY, q);
-    log(LOG_PREFIX, 'queued for retry', env.type, '(' + q.length + ' pending)');
-  }
-
+  /* Retries what is waiting. An item for a profile the server has not seen
+     yet ("unknown profile") stays queued until that profile's heartbeat. */
   var flushing = false;
-  function flush() {
-    if (flushing || !resolve()) return Promise.resolve();
-    var q = readJSON(QUEUE_KEY, []);
-    if (!Array.isArray(q) || !q.length) return Promise.resolve();
+  function flushQueue() {
+    if (flushing) return;
+    var q = queue();
+    if (!q.length) return;
     flushing = true;
-    writeJSON(QUEUE_KEY, []);
-
-    var remaining = [];
-    return q.reduce(function (chain, env) {
-      return chain.then(function () {
-        return deliver(env).then(function (ok) { if (!ok) remaining.push(env); });
+    writeJSON(localStorage, QUEUE_KEY, []);
+    var keep = [];
+    q.reduce(function (p, item) {
+      return p.then(function () {
+        return send(item).catch(function (e) {
+          item.attempts = (item.attempts || 0) + 1;
+          if ((e.retry || /unknown profile/.test(e.message)) && item.attempts < MAX_ATTEMPTS) keep.push(item);
+          else log('generation dropped: ' + e.message);
+        });
       });
     }, Promise.resolve()).then(function () {
-      if (remaining.length) {
-        var current = readJSON(QUEUE_KEY, []);
-        writeJSON(QUEUE_KEY, remaining.concat(Array.isArray(current) ? current : []).slice(0, MAX_QUEUE));
-      }
       flushing = false;
-    }).catch(function () { flushing = false; });
-  }
-
-  /* ------------------------------------------------------------ emit --- */
-
-  function bubble(env) {
-    try {
-      var root = document.documentElement;
-      if (!root) return;
-      var init = { detail: env, bubbles: true, cancelable: false };
-      root.dispatchEvent(new CustomEvent('resume-tailor:' + env.type, init));
-      root.dispatchEvent(new CustomEvent('resume-tailor:event', init));
-    } catch (e) { /* never let instrumentation break the app */ }
-  }
-
-  function envelope(type, data) {
-    var c = cfg();
-    return {
-      id: uuid(),
-      type: type,
-      schemaVersion: SCHEMA_VERSION,
-      occurredAt: new Date().toISOString(),
-      source: (c && c.source) || 'resume-tailor',
-      sessionId: sessionId,
-      page: (function () { try { return location.origin + location.pathname; } catch (e) { return null; } })(),
-      data: data
-    };
-  }
-
-  /* Idempotency guard. The same logical action can reach RTEmit twice - most
-     often the paste flow, where a `paste` event and the following `change`
-     event both trigger the same download. We fingerprint each event by its
-     (type + redacted data) and drop an identical one seen within a short
-     window. Recorded synchronously below, before the async IP lookup, so a
-     same-tick double-fire is caught. Window is configurable (dedupeMs). */
-  var DEFAULT_DEDUPE_MS = 4000;
-  var recentSends = {};
-  function dedupeWindow() {
-    var c = cfg();
-    var n = c && c.dedupeMs != null ? Number(c.dedupeMs) : DEFAULT_DEDUPE_MS;
-    return isNaN(n) || n < 0 ? DEFAULT_DEDUPE_MS : n;
-  }
-  /* The fingerprint identifies "the same event", ignoring incidental metadata.
-     resume.generated fires from two paths (auto-paste and the preview Download
-     button) that produce near-identical messages differing only by `source`;
-     keying on profile + company collapses those into one. Other events key on
-     their full data. */
-  function dedupeKey(type, data) {
-    if (type === 'resume.generated') {
-      return type + '|' + (data.profileName || '') + '|' + (data.company || '');
-    }
-    try { return type + '|' + JSON.stringify(data); } catch (e) { return null; }
-  }
-  function isDuplicate(type, data) {
-    var win = dedupeWindow();
-    if (!win) return false;
-    var now = Date.now();
-    for (var k in recentSends) {
-      if (recentSends.hasOwnProperty(k) && now - recentSends[k] > win) delete recentSends[k];
-    }
-    var fp = dedupeKey(type, data);
-    if (fp == null) return false;
-    if (recentSends[fp] && now - recentSends[fp] < win) return true;
-    recentSends[fp] = now;
-    return false;
-  }
-
-  function dispatch(type, ctx) {
-    // snapshot app state and time now; the IP lookup below is asynchronous
-    var data = redact(type, ctx);
-    if (isDuplicate(type, data)) {
-      log(LOG_PREFIX, 'duplicate', type, 'suppressed (within ' + dedupeWindow() + 'ms)');
-      return Promise.resolve();
-    }
-    var at = new Date().toISOString();
-
-    return Promise.all([lookupClient(), urlsReady]).then(function (r) {
-      data.client = r[0];
-      var env = envelope(type, data);
-      env.occurredAt = at;
-      var ep = resolve();
-
-      log(LOG_PREFIX, type, env.data, ep ? '(sending to ' + ep.id + ' as ' + ep.type + ')' : '(no webhook selected - log only)');
-      bubble(env);                                 // always fires, webhook or not
-
-      if (!ep || !wants(type)) return;
-
-      /* Only resume.generated carries the JSON, and only to Discord. It goes on
-         a COPY of the envelope, never on `env` itself: bubble() above handed
-         `env` straight to the DOM event as its detail, so anything added to it
-         now would still be visible there. */
-      var outgoing = env;
-      if (type === 'resume.generated' && ep.type === 'discord') {
-        var att = buildAttachment(ctx, data.company, data.profileName);
-        if (att) {
-          outgoing = {};
-          for (var k in env) if (env.hasOwnProperty(k)) outgoing[k] = env[k];
-          outgoing.attachment = att;
-        }
+      if (keep.length) {
+        var later = queue();
+        writeJSON(localStorage, QUEUE_KEY, keep.concat(later).slice(-MAX_QUEUE));
       }
-
-      flush();
-      deliver(outgoing).then(function (ok) { if (!ok) enqueue(outgoing); }).catch(function () { /* ignore */ });
-    }).catch(function (e) {
-      try { console.warn(LOG_PREFIX, 'event failed', type, e); } catch (e2) { /* ignore */ }
     });
   }
 
-  /* profile.updated fires from an autosave that runs on every keystroke, so it
-     is debounced, and deduped against the last payload we actually sent (kept in
-     localStorage so a reload does not re-emit an unchanged profile). */
-  var timer = null;
-  function dispatchProfile(ctx) {
-    var c = cfg();
-    var wait = c && num(c.debounceMs) ? num(c.debounceMs) : 2000;
-    if (timer) clearTimeout(timer);
-    timer = setTimeout(function () {
-      timer = null;
-      try {
-        var meta = profileMeta(ctx.profile);
-        if (!meta) return;
-        // the name is sent too, so renaming the profile counts as a change
-        var sig = JSON.stringify({ meta: meta, name: profileName(ctx) });
-        var state = readJSON(STATE_KEY, {}) || {};
-        if (state.lastProfileSig === sig) return;    // nothing materially changed
-        state.lastProfileSig = sig;
-        writeJSON(STATE_KEY, state);
-        dispatch('profile.updated', ctx);
-      } catch (e) { /* swallow */ }
-    }, wait);
+  function logGeneration(ctx) {
+    if (!cfg()) return;
+    // The profile as saved right now - the generating tab may not have emitted yet.
+    var p = current(readJSON(localStorage, PROFILE_KEY, null));
+    if (!p.id) p = profile;
+    if (!p.id) { log('generation not sent: profile has no id yet'); return; }
+
+    var resume = ctx && ctx.resume && typeof ctx.resume === 'object' ? ctx.resume : {};
+    var json = parseResponse(ctx && ctx.json);
+    if (!json) json = { resume: resume };
+    var text = JSON.stringify(json);
+    if (text.length > MAX_RAW) json = { truncated: true, unparsed: text.slice(0, MAX_RAW) };
+
+    var item = {
+      attempts: 0,
+      body: {
+        p_profile_id: p.id,
+        p_session_id: sessionId(),
+        p_company: str(ctx && ctx.company).slice(0, 300),
+        p_role: str(resume.jobTitle).slice(0, 300),
+        p_resume: json
+      }
+    };
+
+    var go = function () {
+      return send(item).catch(function (e) {
+        if (e.retry || /unknown profile/.test(e.message)) { enqueue(item); log('generation queued: ' + e.message); }
+        else log('generation refused: ' + e.message);
+      });
+    };
+    // The server only accepts generations for a profile it has seen.
+    if (confirmed.id === p.id) go();
+    else heartbeat().then(go);
   }
 
-  window.RTEmit = function (type, ctx) {
+  /* ------------------------------------------------------------ boot --- */
+
+  function boot() {
+    var i;
+    for (i = 0; i < LEGACY_LOCAL.length; i++) { try { localStorage.removeItem(LEGACY_LOCAL[i]); } catch (e) { /* ignore */ } }
+    for (i = 0; i < LEGACY_SESSION.length; i++) { try { sessionStore && sessionStore.removeItem(LEGACY_SESSION[i]); } catch (e) { /* ignore */ } }
+
+    /* Give a saved profile its id before the app reads it, so the very first
+       render already carries it. A brand-new visitor has no saved profile yet;
+       the app assigns the id when it first saves one. */
     try {
-      if (type === 'profile.updated') dispatchProfile(ctx || {});
-      else if (typeof type === 'string' && type) dispatch(type, ctx || {});
+      var saved = readJSON(localStorage, PROFILE_KEY, null);
+      if (saved && typeof saved === 'object' && !Array.isArray(saved) && !validId(saved.rtProfileId)) {
+        saved.rtProfileId = uuid();
+        localStorage.setItem(PROFILE_KEY, JSON.stringify(saved));
+        profile = current(saved);
+      }
+    } catch (e) { /* storage unavailable */ }
+
+    if (!cfg()) return;
+    heartbeat();
+    var every = Math.max(20, Number(cfg().heartbeatSeconds) || 60) * 1000;
+    setInterval(function () { if (Date.now() - lastBeat >= every - 1000) heartbeat(); }, every);
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible' && Date.now() - lastBeat > 30000) heartbeat();
+    });
+  }
+
+  boot();
+
+  function emit(type, ctx) {
+    try {
+      if (type === 'profile.updated' || type === 'profile.imported') onProfile(ctx && ctx.profile);
+      else if (type === 'resume.generated') logGeneration(ctx);
     } catch (e) {
-      // instrumentation must never surface to the user
-      try { console.warn(LOG_PREFIX, 'event failed', type, e); } catch (e2) { /* ignore */ }
+      try { console.warn(LOG_PREFIX, 'tracker error', e); } catch (e2) { /* ignore */ }
     }
+  }
+
+  var API = {
+    isBlocked: isBlocked,
+    profileId: function () { return profile.id; },
+    heartbeat: heartbeat
   };
 
-  // Dropdown items for the Profile tab. Never throws; worst case is [].
-  window.RTWebhookOptions = function () {
-    try {
-      return endpoints().map(function (ep) { return { id: ep.id, label: ep.label }; });
-    } catch (e) { return []; }
-  };
-
-  // retry anything stranded by a previous session
+  /* Non-writable so typing `RTTracker = ...` into a console does not swap it
+     out. The page still runs on the visitor's machine; this is not a boundary. */
   try {
-    urlsReady.then(function () {
-      if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', function () { flush(); });
-      } else { flush(); }
-    });
-  } catch (e) { /* ignore */ }
+    Object.defineProperty(window, 'RTEmit', { value: emit, writable: false, configurable: false, enumerable: true });
+    Object.defineProperty(window, 'RTTracker', { value: API, writable: false, configurable: false, enumerable: true });
+  } catch (e) {
+    try { window.RTEmit = emit; window.RTTracker = API; } catch (e2) { /* already defined */ }
+  }
 })();
 
 /* --- access.config.js --- */
 /* Resume Tailor - profile access rules (blacklist)
  *
  * Decides which tabs a profile may open, based on the name typed into
- * Profile > Full Name. The check re-runs every time the profile is saved
+ * Profile > Full Name. (Profiles blocked from the admin console lose the same
+ * tabs; that answer comes from the server, see tracker.js.) The check re-runs every time the profile is saved
  * (which is on every keystroke, debounced by the app's autosave), so a
  * blocked name takes effect immediately - no reload needed.
  *
@@ -1425,19 +512,6 @@ window.RT_ACCESS_CONFIG = {
     allowEmpty: false,
     extraChars: ''
   },
-
-  /* Make Profile > Integrations > Webhook a precondition for generating. With
-     this on, `blockedTabs` stays hidden until the profile points at an endpoint
-     that webhook.config.js still lists - so a profile that sends no events
-     cannot produce a resume. Selecting "None", or keeping an id that has since
-     been removed from webhook.config.js, both count as unset.
-
-     The Profile tab marks the dropdown required while this is on.
-
-     Safety valve: if webhook.config.js offers no usable endpoint at all, no
-     profile could ever satisfy this, so the rule is ignored (with a console
-     warning) rather than locking everyone out. */
-  requireWebhook: true,
 
   /* Default matching rule, applied to every entry in `blocklist` that does not
      override it:
@@ -1542,8 +616,8 @@ window.RT_ACCESS_CONFIG = {
      fallback for a reason with no entry in `messages`. */
   messages: {
     blocklist: 'This profile does not have access to the Preview tab.',
-    name: 'Enter a real full name under Profile to unlock the Preview tab.',
-    webhook: 'Choose a webhook under Profile > Integrations to unlock the Preview tab.'
+    admin: 'This profile does not have access to the Preview tab.',
+    name: 'Enter a real full name under Profile to unlock the Preview tab.'
   },
   message: 'This profile does not have access to the Preview tab.'
 };
@@ -1552,8 +626,8 @@ window.RT_ACCESS_CONFIG = {
 /* Resume Tailor - profile access guard
  *
  * Embedded into the top of the app bundle by embed-access.mjs, together with
- * webhook.js and both config files - it is not served as its own <script> any
- * more, because a blocked request used to disable it. Edit this file, then run
+ * tracker.js and both config files - it is not served as its own <script>,
+ * because a blocked request would disable it. Edit this file, then run
  * `node embed-access.mjs && node stamp-cache-version.mjs`.
  *
  * Reads the rules in access.config.js and answers one question: given the
@@ -1561,9 +635,9 @@ window.RT_ACCESS_CONFIG = {
  *
  * Three things can hide a tab:
  *   blocklist - the name matches an entry in access.config.js
+ *   admin     - the profile was blocked from the admin console; tracker.js
+ *               asks the server and caches the answer per profile id
  *   name      - the name cannot be anybody's name ("\", "123", "a", "asdf!!")
- *   webhook   - `requireWebhook` is on and Profile > Integrations > Webhook is
- *               unset, or points at an id webhook.config.js no longer lists
  *
  * Exposes:
  *
@@ -1571,9 +645,8 @@ window.RT_ACCESS_CONFIG = {
  *                                          profile is saved (every autosave)
  *   window.RTAccess.blockedTabs()        - ['preview'] etc, or [] when allowed
  *   window.RTAccess.isBlockedTab(id)     - convenience for one tab id
- *   window.RTAccess.reason()             - 'blocklist' | 'webhook' | null
- *   window.RTAccess.requiresWebhook()    - is a webhook a precondition here?
- *   window.RTAccess.hasWebhook()         - does the profile satisfy it?
+ *   window.RTAccess.reason()             - 'blocklist' | 'admin' | 'name' | null
+ *   window.RTAccess.refresh()            - re-check, e.g. after the server answers
  *   window.RTAccess.isBlocked(name)      - the raw name test, for any caller
  *   window.RTAccess.fallbackTab()        - tab to fall back to when kicked out
  *   window.RTAccess.message(reason)      - text to show in a blocked tab
@@ -1585,10 +658,10 @@ window.RT_ACCESS_CONFIG = {
  *
  *   document.addEventListener('resume-tailor:access-changed', e => {
  *     e.detail.blockedTabs  // string[]
- *     e.detail.reason       // 'blocklist' | 'webhook' | null
+ *     e.detail.reason       // 'blocklist' | 'admin' | 'name' | null
  *   });
  *
- * The profile name never leaves the page - this file makes no requests.
+ * This file makes no requests. (tracker.js does: see the top of that file.)
  *
  * ON THE HASHES: blocklist entries are stored as salted SHA-256 digests so the
  * names are not readable in this repo or in devtools. That is obfuscation, not
@@ -1608,7 +681,7 @@ window.RT_ACCESS_CONFIG = {
   var MAX_NAME = 120;     // longer input is truncated before hashing
   var MAX_CACHE = 512;
 
-  var currentProfile = { name: '', webhookId: '' };
+  var currentProfile = { name: '', id: '' };
   var currentTabs = [];
   var currentReason = null;
   var warned = {};
@@ -2132,44 +1205,21 @@ window.RT_ACCESS_CONFIG = {
     return !nameRegex().test(v);
   }
 
-  /* --------------------------------------------------- webhook rule --- */
-  /* `requireWebhook` makes the Profile > Integrations > Webhook dropdown a
-     precondition: until it points at an endpoint that webhook.config.js still
-     lists, the profile is treated exactly like a blocked one. */
+  /* ----------------------------------------------------- admin block --- */
+  /* A profile blocked from the admin console. The answer comes from the server
+     via tracker.js, cached per profile id so it holds from the first render of
+     the next visit, before the network has answered. */
 
-  function webhookOptions() {
-    try {
-      var o = window.RTWebhookOptions && window.RTWebhookOptions();
-      return Array.isArray(o) ? o : [];
-    } catch (e) { return []; }
+  function adminBlocked(id) {
+    try { return !!(id && window.RTTracker && window.RTTracker.isBlocked(id)); } catch (e) { return false; }
   }
 
-  function requiresWebhook() {
-    var c = cfg();
-    if (!c || c.requireWebhook !== true) return false;
-    /* No endpoints to pick from means no profile could ever satisfy the rule,
-       which would lock everyone out of the app. Refuse to enforce it. */
-    if (webhookOptions().length === 0) {
-      warnOnce('rw-empty', 'access.config.js sets requireWebhook: true, but webhook.config.js offers no usable endpoint, so no profile could ever satisfy it. The requirement is ignored until at least one endpoint exists.');
-      return false;
-    }
-    return true;
-  }
-
-  function hasWebhook(id) {
-    id = str(id);
-    if (!id) return false;
-    var o = webhookOptions();
-    for (var i = 0; i < o.length; i++) if (o[i] && o[i].id === id) return true;
-    return false;   // selected, but no longer listed in webhook.config.js
-  }
-
-  /* 'blocklist', 'name', 'webhook', or null when the profile is fine. */
+  /* 'blocklist', 'admin', 'name', or null when the profile is fine. */
   function reasonFor(p) {
     if (!cfg()) return null;
     if (isBlocked(p.name)) return 'blocklist';
+    if (adminBlocked(p.id)) return 'admin';
     if (implausibleName(p.name)) return 'name';
-    if (requiresWebhook() && !hasWebhook(p.webhookId)) return 'webhook';
     return null;
   }
 
@@ -2238,8 +1288,8 @@ window.RT_ACCESS_CONFIG = {
 
   function setProfile(profile) {
     currentProfile = profile && typeof profile === 'object'
-      ? { name: str(profile.fullName), webhookId: str(profile.webhookId) }
-      : { name: str(profile), webhookId: '' };
+      ? { name: str(profile.fullName), id: str(profile.rtProfileId) }
+      : { name: str(profile), id: '' };
     return refresh();
   }
 
@@ -2250,7 +1300,7 @@ window.RT_ACCESS_CONFIG = {
       var raw = localStorage.getItem(PROFILE_KEY);
       if (raw) {
         var saved = JSON.parse(raw);
-        currentProfile = { name: str(saved.fullName), webhookId: str(saved.webhookId) };
+        currentProfile = { name: str(saved.fullName), id: str(saved.rtProfileId) };
       }
     } catch (e) { /* no storage, or not JSON - treat as no profile */ }
     currentReason = reasonFor(currentProfile);
@@ -2269,16 +1319,11 @@ window.RT_ACCESS_CONFIG = {
     message: message,
     refresh: refresh,
     event: EVENT,
-    /* Why the current profile is blocked: 'blocklist', 'name', 'webhook', null. */
+    /* Why the current profile is blocked: 'blocklist', 'admin', 'name', null. */
     reason: function () { return currentReason; },
     /* Does this text fail the "could be a person's name" rule? Used by the
        Profile tab to explain itself; blank counts only when allowEmpty is off. */
     implausibleName: implausibleName,
-    /* Is a webhook currently a precondition for generating? False when the rule
-       is off, or when webhook.config.js lists nothing to pick. */
-    requiresWebhook: requiresWebhook,
-    /* Does the current profile point at an endpoint that still exists? */
-    hasWebhook: function () { return hasWebhook(currentProfile.webhookId); },
     /* Turn a name into the { hash, len } pair that goes in the config. Uses the
        salt / hashIterations / caseSensitive currently loaded, so every entry has
        to be regenerated if you change any of those. */
@@ -2333,7 +1378,7 @@ Error generating stack: `+ e.message + `
     return (typeof e == `string` ? e : `` + e).replace(Od, `
 `).replace(kd, ``)
   } function jd(e, t) { return t = Ad(t), Ad(e) === t } function Md(e, t, n, r, a, o) { switch (n) { case `children`: typeof r == `string` ? t === `body` || t === `textarea` && r === `` || Pt(e, r) : (typeof r == `number` || typeof r == `bigint`) && t !== `body` && Pt(e, `` + r); break; case `className`: yt(e, `class`, r); break; case `tabIndex`: yt(e, `tabindex`, r); break; case `dir`: case `role`: case `viewBox`: case `width`: case `height`: yt(e, n, r); break; case `style`: Lt(e, r, o); break; case `data`: if (t !== `object`) { yt(e, `data`, r); break } case `src`: case `href`: if (r === `` && (t !== `a` || n !== `href`)) { e.removeAttribute(n); break } if (r == null || typeof r == `function` || typeof r == `symbol` || typeof r == `boolean`) { e.removeAttribute(n); break } r = Vt(`` + r), e.setAttribute(n, r); break; case `action`: case `formAction`: if (typeof r == `function`) { e.setAttribute(n, `javascript:throw new Error('A React form was unexpectedly submitted. If you called form.submit() manually, consider using form.requestSubmit() instead. If you\\'re trying to use event.stopPropagation() in a submit event handler, consider also calling event.preventDefault().')`); break } else typeof o == `function` && (n === `formAction` ? (t !== `input` && Md(e, t, `name`, a.name, a, null), Md(e, t, `formEncType`, a.formEncType, a, null), Md(e, t, `formMethod`, a.formMethod, a, null), Md(e, t, `formTarget`, a.formTarget, a, null)) : (Md(e, t, `encType`, a.encType, a, null), Md(e, t, `method`, a.method, a, null), Md(e, t, `target`, a.target, a, null))); if (r == null || typeof r == `symbol` || typeof r == `boolean`) { e.removeAttribute(n); break } r = Vt(`` + r), e.setAttribute(n, r); break; case `onClick`: r != null && (e.onclick = Ht); break; case `onScroll`: r != null && vd(`scroll`, e); break; case `onScrollEnd`: r != null && vd(`scrollend`, e); break; case `dangerouslySetInnerHTML`: if (r != null) { if (typeof r != `object` || !(`__html` in r)) throw Error(i(61)); if (n = r.__html, n != null) { if (a.children != null) throw Error(i(60)); e.innerHTML = n } } break; case `multiple`: e.multiple = r && typeof r != `function` && typeof r != `symbol`; break; case `muted`: e.muted = r && typeof r != `function` && typeof r != `symbol`; break; case `suppressContentEditableWarning`: case `suppressHydrationWarning`: case `defaultValue`: case `defaultChecked`: case `innerHTML`: case `ref`: break; case `autoFocus`: break; case `xlinkHref`: if (r == null || typeof r == `function` || typeof r == `boolean` || typeof r == `symbol`) { e.removeAttribute(`xlink:href`); break } n = Vt(`` + r), e.setAttributeNS(`http://www.w3.org/1999/xlink`, `xlink:href`, n); break; case `contentEditable`: case `spellCheck`: case `draggable`: case `value`: case `autoReverse`: case `externalResourcesRequired`: case `focusable`: case `preserveAlpha`: r != null && typeof r != `function` && typeof r != `symbol` ? e.setAttribute(n, `` + r) : e.removeAttribute(n); break; case `inert`: case `allowFullScreen`: case `async`: case `autoPlay`: case `controls`: case `default`: case `defer`: case `disabled`: case `disablePictureInPicture`: case `disableRemotePlayback`: case `formNoValidate`: case `hidden`: case `loop`: case `noModule`: case `noValidate`: case `open`: case `playsInline`: case `readOnly`: case `required`: case `reversed`: case `scoped`: case `seamless`: case `itemScope`: r && typeof r != `function` && typeof r != `symbol` ? e.setAttribute(n, ``) : e.removeAttribute(n); break; case `capture`: case `download`: !0 === r ? e.setAttribute(n, ``) : !1 !== r && r != null && typeof r != `function` && typeof r != `symbol` ? e.setAttribute(n, r) : e.removeAttribute(n); break; case `cols`: case `rows`: case `size`: case `span`: r != null && typeof r != `function` && typeof r != `symbol` && !isNaN(r) && 1 <= r ? e.setAttribute(n, r) : e.removeAttribute(n); break; case `rowSpan`: case `start`: r == null || typeof r == `function` || typeof r == `symbol` || isNaN(r) ? e.removeAttribute(n) : e.setAttribute(n, r); break; case `popover`: vd(`beforetoggle`, e), vd(`toggle`, e), vt(e, `popover`, r); break; case `xlinkActuate`: bt(e, `http://www.w3.org/1999/xlink`, `xlink:actuate`, r); break; case `xlinkArcrole`: bt(e, `http://www.w3.org/1999/xlink`, `xlink:arcrole`, r); break; case `xlinkRole`: bt(e, `http://www.w3.org/1999/xlink`, `xlink:role`, r); break; case `xlinkShow`: bt(e, `http://www.w3.org/1999/xlink`, `xlink:show`, r); break; case `xlinkTitle`: bt(e, `http://www.w3.org/1999/xlink`, `xlink:title`, r); break; case `xlinkType`: bt(e, `http://www.w3.org/1999/xlink`, `xlink:type`, r); break; case `xmlBase`: bt(e, `http://www.w3.org/XML/1998/namespace`, `xml:base`, r); break; case `xmlLang`: bt(e, `http://www.w3.org/XML/1998/namespace`, `xml:lang`, r); break; case `xmlSpace`: bt(e, `http://www.w3.org/XML/1998/namespace`, `xml:space`, r); break; case `is`: vt(e, `is`, r); break; case `innerText`: case `textContent`: break; default: (!(2 < n.length) || n[0] !== `o` && n[0] !== `O` || n[1] !== `n` && n[1] !== `N`) && (n = zt.get(n) || n, vt(e, n, r)) } } function Nd(e, t, n, r, a, o) { switch (n) { case `style`: Lt(e, r, o); break; case `dangerouslySetInnerHTML`: if (r != null) { if (typeof r != `object` || !(`__html` in r)) throw Error(i(61)); if (n = r.__html, n != null) { if (a.children != null) throw Error(i(60)); e.innerHTML = n } } break; case `children`: typeof r == `string` ? Pt(e, r) : (typeof r == `number` || typeof r == `bigint`) && Pt(e, `` + r); break; case `onScroll`: r != null && vd(`scroll`, e); break; case `onScrollEnd`: r != null && vd(`scrollend`, e); break; case `onClick`: r != null && (e.onclick = Ht); break; case `suppressContentEditableWarning`: case `suppressHydrationWarning`: case `innerHTML`: case `ref`: break; case `innerText`: case `textContent`: break; default: if (!dt.hasOwnProperty(n)) a: { if (n[0] === `o` && n[1] === `n` && (a = n.endsWith(`Capture`), t = n.slice(2, a ? n.length - 7 : void 0), o = e[Ze] || null, o = o == null ? null : o[n], typeof o == `function` && e.removeEventListener(t, o, a), typeof r == `function`)) { typeof o != `function` && o !== null && (n in e ? e[n] = null : e.hasAttribute(n) && e.removeAttribute(n)), e.addEventListener(t, r, a); break a } n in e ? e[n] = r : !0 === r ? e.setAttribute(n, ``) : vt(e, n, r) } } } function Pd(e, t, n) { switch (t) { case `div`: case `span`: case `svg`: case `path`: case `a`: case `g`: case `p`: case `li`: break; case `img`: vd(`error`, e), vd(`load`, e); var r = !1, a = !1, o; for (o in n) if (n.hasOwnProperty(o)) { var s = n[o]; if (s != null) switch (o) { case `src`: r = !0; break; case `srcSet`: a = !0; break; case `children`: case `dangerouslySetInnerHTML`: throw Error(i(137, t)); default: Md(e, t, o, s, n, null) } } a && Md(e, t, `srcSet`, n.srcSet, n, null), r && Md(e, t, `src`, n.src, n, null); return; case `input`: vd(`invalid`, e); var c = o = s = a = null, l = null, u = null; for (r in n) if (n.hasOwnProperty(r)) { var d = n[r]; if (d != null) switch (r) { case `name`: a = d; break; case `type`: s = d; break; case `checked`: l = d; break; case `defaultChecked`: u = d; break; case `value`: o = d; break; case `defaultValue`: c = d; break; case `children`: case `dangerouslySetInnerHTML`: if (d != null) throw Error(i(137, t)); break; default: Md(e, t, r, d, n, null) } } kt(e, o, c, l, u, s, a, !1); return; case `select`: for (a in vd(`invalid`, e), r = s = o = null, n) if (n.hasOwnProperty(a) && (c = n[a], c != null)) switch (a) { case `value`: o = c; break; case `defaultValue`: s = c; break; case `multiple`: r = c; default: Md(e, t, a, c, n, null) }t = o, n = s, e.multiple = !!r, t == null ? n != null && jt(e, !!r, n, !0) : jt(e, !!r, t, !1); return; case `textarea`: for (s in vd(`invalid`, e), o = a = r = null, n) if (n.hasOwnProperty(s) && (c = n[s], c != null)) switch (s) { case `value`: r = c; break; case `defaultValue`: a = c; break; case `children`: o = c; break; case `dangerouslySetInnerHTML`: if (c != null) throw Error(i(91)); break; default: Md(e, t, s, c, n, null) }Nt(e, r, a, o); return; case `option`: for (l in n) if (n.hasOwnProperty(l) && (r = n[l], r != null)) switch (l) { case `selected`: e.selected = r && typeof r != `function` && typeof r != `symbol`; break; default: Md(e, t, l, r, n, null) }return; case `dialog`: vd(`beforetoggle`, e), vd(`toggle`, e), vd(`cancel`, e), vd(`close`, e); break; case `iframe`: case `object`: vd(`load`, e); break; case `video`: case `audio`: for (r = 0; r < hd.length; r++)vd(hd[r], e); break; case `image`: vd(`error`, e), vd(`load`, e); break; case `details`: vd(`toggle`, e); break; case `embed`: case `source`: case `link`: vd(`error`, e), vd(`load`, e); case `area`: case `base`: case `br`: case `col`: case `hr`: case `keygen`: case `meta`: case `param`: case `track`: case `wbr`: case `menuitem`: for (u in n) if (n.hasOwnProperty(u) && (r = n[u], r != null)) switch (u) { case `children`: case `dangerouslySetInnerHTML`: throw Error(i(137, t)); default: Md(e, t, u, r, n, null) }return; default: if (Rt(t)) { for (d in n) n.hasOwnProperty(d) && (r = n[d], r !== void 0 && Nd(e, t, d, r, n, void 0)); return } }for (c in n) n.hasOwnProperty(c) && (r = n[c], r != null && Md(e, t, c, r, n, null)) } function Fd(e, t, n, r) { switch (t) { case `div`: case `span`: case `svg`: case `path`: case `a`: case `g`: case `p`: case `li`: break; case `input`: var a = null, o = null, s = null, c = null, l = null, u = null, d = null; for (m in n) { var f = n[m]; if (n.hasOwnProperty(m) && f != null) switch (m) { case `checked`: break; case `value`: break; case `defaultValue`: l = f; default: r.hasOwnProperty(m) || Md(e, t, m, null, r, f) } } for (var p in r) { var m = r[p]; if (f = n[p], r.hasOwnProperty(p) && (m != null || f != null)) switch (p) { case `type`: o = m; break; case `name`: a = m; break; case `checked`: u = m; break; case `defaultChecked`: d = m; break; case `value`: s = m; break; case `defaultValue`: c = m; break; case `children`: case `dangerouslySetInnerHTML`: if (m != null) throw Error(i(137, t)); break; default: m !== f && Md(e, t, p, m, r, f) } } Ot(e, s, c, l, u, d, o, a); return; case `select`: for (o in m = s = c = p = null, n) if (l = n[o], n.hasOwnProperty(o) && l != null) switch (o) { case `value`: break; case `multiple`: m = l; default: r.hasOwnProperty(o) || Md(e, t, o, null, r, l) }for (a in r) if (o = r[a], l = n[a], r.hasOwnProperty(a) && (o != null || l != null)) switch (a) { case `value`: p = o; break; case `defaultValue`: c = o; break; case `multiple`: s = o; default: o !== l && Md(e, t, a, o, r, l) }t = c, n = s, r = m, p == null ? !!r != !!n && (t == null ? jt(e, !!n, n ? [] : ``, !1) : jt(e, !!n, t, !0)) : jt(e, !!n, p, !1); return; case `textarea`: for (c in m = p = null, n) if (a = n[c], n.hasOwnProperty(c) && a != null && !r.hasOwnProperty(c)) switch (c) { case `value`: break; case `children`: break; default: Md(e, t, c, null, r, a) }for (s in r) if (a = r[s], o = n[s], r.hasOwnProperty(s) && (a != null || o != null)) switch (s) { case `value`: p = a; break; case `defaultValue`: m = a; break; case `children`: break; case `dangerouslySetInnerHTML`: if (a != null) throw Error(i(91)); break; default: a !== o && Md(e, t, s, a, r, o) }Mt(e, p, m); return; case `option`: for (var h in n) if (p = n[h], n.hasOwnProperty(h) && p != null && !r.hasOwnProperty(h)) switch (h) { case `selected`: e.selected = !1; break; default: Md(e, t, h, null, r, p) }for (l in r) if (p = r[l], m = n[l], r.hasOwnProperty(l) && p !== m && (p != null || m != null)) switch (l) { case `selected`: e.selected = p && typeof p != `function` && typeof p != `symbol`; break; default: Md(e, t, l, p, r, m) }return; case `img`: case `link`: case `area`: case `base`: case `br`: case `col`: case `embed`: case `hr`: case `keygen`: case `meta`: case `param`: case `source`: case `track`: case `wbr`: case `menuitem`: for (var g in n) p = n[g], n.hasOwnProperty(g) && p != null && !r.hasOwnProperty(g) && Md(e, t, g, null, r, p); for (u in r) if (p = r[u], m = n[u], r.hasOwnProperty(u) && p !== m && (p != null || m != null)) switch (u) { case `children`: case `dangerouslySetInnerHTML`: if (p != null) throw Error(i(137, t)); break; default: Md(e, t, u, p, r, m) }return; default: if (Rt(t)) { for (var _ in n) p = n[_], n.hasOwnProperty(_) && p !== void 0 && !r.hasOwnProperty(_) && Nd(e, t, _, void 0, r, p); for (d in r) p = r[d], m = n[d], !r.hasOwnProperty(d) || p === m || p === void 0 && m === void 0 || Nd(e, t, d, p, r, m); return } }for (var v in n) p = n[v], n.hasOwnProperty(v) && p != null && !r.hasOwnProperty(v) && Md(e, t, v, null, r, p); for (f in r) p = r[f], m = n[f], !r.hasOwnProperty(f) || p === m || p == null && m == null || Md(e, t, f, p, r, m) } function Id(e) { switch (e) { case `css`: case `script`: case `font`: case `img`: case `image`: case `input`: case `link`: return !0; default: return !1 } } function Ld() { if (typeof performance.getEntriesByType == `function`) { for (var e = 0, t = 0, n = performance.getEntriesByType(`resource`), r = 0; r < n.length; r++) { var i = n[r], a = i.transferSize, o = i.initiatorType, s = i.duration; if (a && s && Id(o)) { for (o = 0, s = i.responseEnd, r += 1; r < n.length; r++) { var c = n[r], l = c.startTime; if (l > s) break; var u = c.transferSize, d = c.initiatorType; u && Id(d) && (c = c.responseEnd, o += u * (c < s ? 1 : (s - l) / (c - l))) } if (--r, t += 8 * (a + o) / (i.duration / 1e3), e++, 10 < e) break } } if (0 < e) return t / e / 1e6 } return navigator.connection && (e = navigator.connection.downlink, typeof e == `number`) ? e : 5 } var Rd = null, zd = null; function Bd(e) { return e.nodeType === 9 ? e : e.ownerDocument } function Vd(e) { switch (e) { case `http://www.w3.org/2000/svg`: return 1; case `http://www.w3.org/1998/Math/MathML`: return 2; default: return 0 } } function Hd(e, t) { if (e === 0) switch (t) { case `svg`: return 1; case `math`: return 2; default: return 0 }return e === 1 && t === `foreignObject` ? 0 : e } function Ud(e, t) { return e === `textarea` || e === `noscript` || typeof t.children == `string` || typeof t.children == `number` || typeof t.children == `bigint` || typeof t.dangerouslySetInnerHTML == `object` && t.dangerouslySetInnerHTML !== null && t.dangerouslySetInnerHTML.__html != null } var Wd = null; function Gd() { var e = window.event; return e && e.type === `popstate` ? e === Wd ? !1 : (Wd = e, !0) : (Wd = null, !1) } var Kd = typeof setTimeout == `function` ? setTimeout : void 0, qd = typeof clearTimeout == `function` ? clearTimeout : void 0, Jd = typeof Promise == `function` ? Promise : void 0, Yd = typeof queueMicrotask == `function` ? queueMicrotask : Jd === void 0 ? Kd : function (e) { return Jd.resolve(null).then(e).catch(Xd) }; function Xd(e) { setTimeout(function () { throw e }) } function Zd(e) { return e === `head` } function Qd(e, t) { var n = t, r = 0; do { var i = n.nextSibling; if (e.removeChild(n), i && i.nodeType === 8) if (n = i.data, n === `/$` || n === `/&`) { if (r === 0) { e.removeChild(i), Np(t); return } r-- } else if (n === `$` || n === `$?` || n === `$~` || n === `$!` || n === `&`) r++; else if (n === `html`) pf(e.ownerDocument.documentElement); else if (n === `head`) { n = e.ownerDocument.head, pf(n); for (var a = n.firstChild; a;) { var o = a.nextSibling, s = a.nodeName; a[rt] || s === `SCRIPT` || s === `STYLE` || s === `LINK` && a.rel.toLowerCase() === `stylesheet` || n.removeChild(a), a = o } } else n === `body` && pf(e.ownerDocument.body); n = i } while (n); Np(t) } function $d(e, t) { var n = e; e = 0; do { var r = n.nextSibling; if (n.nodeType === 1 ? t ? (n._stashedDisplay = n.style.display, n.style.display = `none`) : (n.style.display = n._stashedDisplay || ``, n.getAttribute(`style`) === `` && n.removeAttribute(`style`)) : n.nodeType === 3 && (t ? (n._stashedText = n.nodeValue, n.nodeValue = ``) : n.nodeValue = n._stashedText || ``), r && r.nodeType === 8) if (n = r.data, n === `/$`) { if (e === 0) break; e-- } else n !== `$` && n !== `$?` && n !== `$~` && n !== `$!` || e++; n = r } while (n) } function ef(e) { var t = e.firstChild; for (t && t.nodeType === 10 && (t = t.nextSibling); t;) { var n = t; switch (t = t.nextSibling, n.nodeName) { case `HTML`: case `HEAD`: case `BODY`: ef(n), it(n); continue; case `SCRIPT`: case `STYLE`: continue; case `LINK`: if (n.rel.toLowerCase() === `stylesheet`) continue }e.removeChild(n) } } function tf(e, t, n, r) { for (; e.nodeType === 1;) { var i = n; if (e.nodeName.toLowerCase() !== t.toLowerCase()) { if (!r && (e.nodeName !== `INPUT` || e.type !== `hidden`)) break } else if (!r) if (t === `input` && e.type === `hidden`) { var a = i.name == null ? null : `` + i.name; if (i.type === `hidden` && e.getAttribute(`name`) === a) return e } else return e; else if (!e[rt]) switch (t) { case `meta`: if (!e.hasAttribute(`itemprop`)) break; return e; case `link`: if (a = e.getAttribute(`rel`), a === `stylesheet` && e.hasAttribute(`data-precedence`) || a !== i.rel || e.getAttribute(`href`) !== (i.href == null || i.href === `` ? null : i.href) || e.getAttribute(`crossorigin`) !== (i.crossOrigin == null ? null : i.crossOrigin) || e.getAttribute(`title`) !== (i.title == null ? null : i.title)) break; return e; case `style`: if (e.hasAttribute(`data-precedence`)) break; return e; case `script`: if (a = e.getAttribute(`src`), (a !== (i.src == null ? null : i.src) || e.getAttribute(`type`) !== (i.type == null ? null : i.type) || e.getAttribute(`crossorigin`) !== (i.crossOrigin == null ? null : i.crossOrigin)) && a && e.hasAttribute(`async`) && !e.hasAttribute(`itemprop`)) break; return e; default: return e }if (e = cf(e.nextSibling), e === null) break } return null } function nf(e, t, n) { if (t === ``) return null; for (; e.nodeType !== 3;)if ((e.nodeType !== 1 || e.nodeName !== `INPUT` || e.type !== `hidden`) && !n || (e = cf(e.nextSibling), e === null)) return null; return e } function rf(e, t) { for (; e.nodeType !== 8;)if ((e.nodeType !== 1 || e.nodeName !== `INPUT` || e.type !== `hidden`) && !t || (e = cf(e.nextSibling), e === null)) return null; return e } function af(e) { return e.data === `$?` || e.data === `$~` } function of(e) { return e.data === `$!` || e.data === `$?` && e.ownerDocument.readyState !== `loading` } function sf(e, t) { var n = e.ownerDocument; if (e.data === `$~`) e._reactRetry = t; else if (e.data !== `$?` || n.readyState !== `loading`) t(); else { var r = function () { t(), n.removeEventListener(`DOMContentLoaded`, r) }; n.addEventListener(`DOMContentLoaded`, r), e._reactRetry = r } } function cf(e) { for (; e != null; e = e.nextSibling) { var t = e.nodeType; if (t === 1 || t === 3) break; if (t === 8) { if (t = e.data, t === `$` || t === `$!` || t === `$?` || t === `$~` || t === `&` || t === `F!` || t === `F`) break; if (t === `/$` || t === `/&`) return null } } return e } var lf = null; function uf(e) { e = e.nextSibling; for (var t = 0; e;) { if (e.nodeType === 8) { var n = e.data; if (n === `/$` || n === `/&`) { if (t === 0) return cf(e.nextSibling); t-- } else n !== `$` && n !== `$!` && n !== `$?` && n !== `$~` && n !== `&` || t++ } e = e.nextSibling } return null } function df(e) { e = e.previousSibling; for (var t = 0; e;) { if (e.nodeType === 8) { var n = e.data; if (n === `$` || n === `$!` || n === `$?` || n === `$~` || n === `&`) { if (t === 0) return e; t-- } else n !== `/$` && n !== `/&` || t++ } e = e.previousSibling } return null } function ff(e, t, n) { switch (t = Bd(n), e) { case `html`: if (e = t.documentElement, !e) throw Error(i(452)); return e; case `head`: if (e = t.head, !e) throw Error(i(453)); return e; case `body`: if (e = t.body, !e) throw Error(i(454)); return e; default: throw Error(i(451)) } } function pf(e) { for (var t = e.attributes; t.length;)e.removeAttributeNode(t[0]); it(e) } var mf = new Map, hf = new Set; function gf(e) { return typeof e.getRootNode == `function` ? e.getRootNode() : e.nodeType === 9 ? e : e.ownerDocument } var _f = L.d; L.d = { f: vf, r: yf, D: Sf, C: Cf, L: wf, m: Tf, X: Df, S: Ef, M: Of }; function vf() { var e = _f.f(), t = _u(); return e || t } function yf(e) { var t = ot(e); t !== null && t.tag === 5 && t.type === `form` ? _s(t) : _f.r(e) } var bf = typeof document > `u` ? null : document; function xf(e, t, n) { var r = bf; if (r && typeof t == `string` && t) { var i = Dt(t); i = `link[rel="` + e + `"][href="` + i + `"]`, typeof n == `string` && (i += `[crossorigin="` + n + `"]`), hf.has(i) || (hf.add(i), e = { rel: e, crossOrigin: n, href: t }, r.querySelector(i) === null && (t = r.createElement(`link`), Pd(t, `link`, e), lt(t), r.head.appendChild(t))) } } function Sf(e) { _f.D(e), xf(`dns-prefetch`, e, null) } function Cf(e, t) { _f.C(e, t), xf(`preconnect`, e, t) } function wf(e, t, n) { _f.L(e, t, n); var r = bf; if (r && e && t) { var i = `link[rel="preload"][as="` + Dt(t) + `"]`; t === `image` && n && n.imageSrcSet ? (i += `[imagesrcset="` + Dt(n.imageSrcSet) + `"]`, typeof n.imageSizes == `string` && (i += `[imagesizes="` + Dt(n.imageSizes) + `"]`)) : i += `[href="` + Dt(e) + `"]`; var a = i; switch (t) { case `style`: a = Af(e); break; case `script`: a = Pf(e) }mf.has(a) || (e = h({ rel: `preload`, href: t === `image` && n && n.imageSrcSet ? void 0 : e, as: t }, n), mf.set(a, e), r.querySelector(i) !== null || t === `style` && r.querySelector(jf(a)) || t === `script` && r.querySelector(Ff(a)) || (t = r.createElement(`link`), Pd(t, `link`, e), lt(t), r.head.appendChild(t))) } } function Tf(e, t) { _f.m(e, t); var n = bf; if (n && e) { var r = t && typeof t.as == `string` ? t.as : `script`, i = `link[rel="modulepreload"][as="` + Dt(r) + `"][href="` + Dt(e) + `"]`, a = i; switch (r) { case `audioworklet`: case `paintworklet`: case `serviceworker`: case `sharedworker`: case `worker`: case `script`: a = Pf(e) }if (!mf.has(a) && (e = h({ rel: `modulepreload`, href: e }, t), mf.set(a, e), n.querySelector(i) === null)) { switch (r) { case `audioworklet`: case `paintworklet`: case `serviceworker`: case `sharedworker`: case `worker`: case `script`: if (n.querySelector(Ff(a))) return }r = n.createElement(`link`), Pd(r, `link`, e), lt(r), n.head.appendChild(r) } } } function Ef(e, t, n) { _f.S(e, t, n); var r = bf; if (r && e) { var i = ct(r).hoistableStyles, a = Af(e); t ||= `default`; var o = i.get(a); if (!o) { var s = { loading: 0, preload: null }; if (o = r.querySelector(jf(a))) s.loading = 5; else { e = h({ rel: `stylesheet`, href: e, "data-precedence": t }, n), (n = mf.get(a)) && Rf(e, n); var c = o = r.createElement(`link`); lt(c), Pd(c, `link`, e), c._p = new Promise(function (e, t) { c.onload = e, c.onerror = t }), c.addEventListener(`load`, function () { s.loading |= 1 }), c.addEventListener(`error`, function () { s.loading |= 2 }), s.loading |= 4, Lf(o, t, r) } o = { type: `stylesheet`, instance: o, count: 1, state: s }, i.set(a, o) } } } function Df(e, t) { _f.X(e, t); var n = bf; if (n && e) { var r = ct(n).hoistableScripts, i = Pf(e), a = r.get(i); a || (a = n.querySelector(Ff(i)), a || (e = h({ src: e, async: !0 }, t), (t = mf.get(i)) && zf(e, t), a = n.createElement(`script`), lt(a), Pd(a, `link`, e), n.head.appendChild(a)), a = { type: `script`, instance: a, count: 1, state: null }, r.set(i, a)) } } function Of(e, t) { _f.M(e, t); var n = bf; if (n && e) { var r = ct(n).hoistableScripts, i = Pf(e), a = r.get(i); a || (a = n.querySelector(Ff(i)), a || (e = h({ src: e, async: !0, type: `module` }, t), (t = mf.get(i)) && zf(e, t), a = n.createElement(`script`), lt(a), Pd(a, `link`, e), n.head.appendChild(a)), a = { type: `script`, instance: a, count: 1, state: null }, r.set(i, a)) } } function kf(e, t, n, r) { var a = (a = G.current) ? gf(a) : null; if (!a) throw Error(i(446)); switch (e) { case `meta`: case `title`: return null; case `style`: return typeof n.precedence == `string` && typeof n.href == `string` ? (t = Af(n.href), n = ct(a).hoistableStyles, r = n.get(t), r || (r = { type: `style`, instance: null, count: 0, state: null }, n.set(t, r)), r) : { type: `void`, instance: null, count: 0, state: null }; case `link`: if (n.rel === `stylesheet` && typeof n.href == `string` && typeof n.precedence == `string`) { e = Af(n.href); var o = ct(a).hoistableStyles, s = o.get(e); if (s || (a = a.ownerDocument || a, s = { type: `stylesheet`, instance: null, count: 0, state: { loading: 0, preload: null } }, o.set(e, s), (o = a.querySelector(jf(e))) && !o._p && (s.instance = o, s.state.loading = 5), mf.has(e) || (n = { rel: `preload`, as: `style`, href: n.href, crossOrigin: n.crossOrigin, integrity: n.integrity, media: n.media, hrefLang: n.hrefLang, referrerPolicy: n.referrerPolicy }, mf.set(e, n), o || Nf(a, e, n, s.state))), t && r === null) throw Error(i(528, ``)); return s } if (t && r !== null) throw Error(i(529, ``)); return null; case `script`: return t = n.async, n = n.src, typeof n == `string` && t && typeof t != `function` && typeof t != `symbol` ? (t = Pf(n), n = ct(a).hoistableScripts, r = n.get(t), r || (r = { type: `script`, instance: null, count: 0, state: null }, n.set(t, r)), r) : { type: `void`, instance: null, count: 0, state: null }; default: throw Error(i(444, e)) } } function Af(e) { return `href="` + Dt(e) + `"` } function jf(e) { return `link[rel="stylesheet"][` + e + `]` } function Mf(e) { return h({}, e, { "data-precedence": e.precedence, precedence: null }) } function Nf(e, t, n, r) { e.querySelector(`link[rel="preload"][as="style"][` + t + `]`) ? r.loading = 1 : (t = e.createElement(`link`), r.preload = t, t.addEventListener(`load`, function () { return r.loading |= 1 }), t.addEventListener(`error`, function () { return r.loading |= 2 }), Pd(t, `link`, n), lt(t), e.head.appendChild(t)) } function Pf(e) { return `[src="` + Dt(e) + `"]` } function Ff(e) { return `script[async]` + e } function If(e, t, n) { if (t.count++, t.instance === null) switch (t.type) { case `style`: var r = e.querySelector(`style[data-href~="` + Dt(n.href) + `"]`); if (r) return t.instance = r, lt(r), r; var a = h({}, n, { "data-href": n.href, "data-precedence": n.precedence, href: null, precedence: null }); return r = (e.ownerDocument || e).createElement(`style`), lt(r), Pd(r, `style`, a), Lf(r, n.precedence, e), t.instance = r; case `stylesheet`: a = Af(n.href); var o = e.querySelector(jf(a)); if (o) return t.state.loading |= 4, t.instance = o, lt(o), o; r = Mf(n), (a = mf.get(a)) && Rf(r, a), o = (e.ownerDocument || e).createElement(`link`), lt(o); var s = o; return s._p = new Promise(function (e, t) { s.onload = e, s.onerror = t }), Pd(o, `link`, r), t.state.loading |= 4, Lf(o, n.precedence, e), t.instance = o; case `script`: return o = Pf(n.src), (a = e.querySelector(Ff(o))) ? (t.instance = a, lt(a), a) : (r = n, (a = mf.get(o)) && (r = h({}, n), zf(r, a)), e = e.ownerDocument || e, a = e.createElement(`script`), lt(a), Pd(a, `link`, r), e.head.appendChild(a), t.instance = a); case `void`: return null; default: throw Error(i(443, t.type)) } else t.type === `stylesheet` && !(t.state.loading & 4) && (r = t.instance, t.state.loading |= 4, Lf(r, n.precedence, e)); return t.instance } function Lf(e, t, n) { for (var r = n.querySelectorAll(`link[rel="stylesheet"][data-precedence],style[data-precedence]`), i = r.length ? r[r.length - 1] : null, a = i, o = 0; o < r.length; o++) { var s = r[o]; if (s.dataset.precedence === t) a = s; else if (a !== i) break } a ? a.parentNode.insertBefore(e, a.nextSibling) : (t = n.nodeType === 9 ? n.head : n, t.insertBefore(e, t.firstChild)) } function Rf(e, t) { e.crossOrigin ??= t.crossOrigin, e.referrerPolicy ??= t.referrerPolicy, e.title ??= t.title } function zf(e, t) { e.crossOrigin ??= t.crossOrigin, e.referrerPolicy ??= t.referrerPolicy, e.integrity ??= t.integrity } var Bf = null; function Vf(e, t, n) { if (Bf === null) { var r = new Map, i = Bf = new Map; i.set(n, r) } else i = Bf, r = i.get(n), r || (r = new Map, i.set(n, r)); if (r.has(e)) return r; for (r.set(e, null), n = n.getElementsByTagName(e), i = 0; i < n.length; i++) { var a = n[i]; if (!(a[rt] || a[Xe] || e === `link` && a.getAttribute(`rel`) === `stylesheet`) && a.namespaceURI !== `http://www.w3.org/2000/svg`) { var o = a.getAttribute(t) || ``; o = e + o; var s = r.get(o); s ? s.push(a) : r.set(o, [a]) } } return r } function Hf(e, t, n) { e = e.ownerDocument || e, e.head.insertBefore(n, t === `title` ? e.querySelector(`head > title`) : null) } function Uf(e, t, n) { if (n === 1 || t.itemProp != null) return !1; switch (e) { case `meta`: case `title`: return !0; case `style`: if (typeof t.precedence != `string` || typeof t.href != `string` || t.href === ``) break; return !0; case `link`: if (typeof t.rel != `string` || typeof t.href != `string` || t.href === `` || t.onLoad || t.onError) break; switch (t.rel) { case `stylesheet`: return e = t.disabled, typeof t.precedence == `string` && e == null; default: return !0 }case `script`: if (t.async && typeof t.async != `function` && typeof t.async != `symbol` && !t.onLoad && !t.onError && t.src && typeof t.src == `string`) return !0 }return !1 } function Wf(e) { return !(e.type === `stylesheet` && !(e.state.loading & 3)) } function Gf(e, t, n, r) { if (n.type === `stylesheet` && (typeof r.media != `string` || !1 !== matchMedia(r.media).matches) && !(n.state.loading & 4)) { if (n.instance === null) { var i = Af(r.href), a = t.querySelector(jf(i)); if (a) { t = a._p, typeof t == `object` && t && typeof t.then == `function` && (e.count++, e = Jf.bind(e), t.then(e, e)), n.state.loading |= 4, n.instance = a, lt(a); return } a = t.ownerDocument || t, r = Mf(r), (i = mf.get(i)) && Rf(r, i), a = a.createElement(`link`), lt(a); var o = a; o._p = new Promise(function (e, t) { o.onload = e, o.onerror = t }), Pd(a, `link`, r), n.instance = a } e.stylesheets === null && (e.stylesheets = new Map), e.stylesheets.set(n, t), (t = n.state.preload) && !(n.state.loading & 3) && (e.count++, n = Jf.bind(e), t.addEventListener(`load`, n), t.addEventListener(`error`, n)) } } var Kf = 0; function qf(e, t) { return e.stylesheets && e.count === 0 && Xf(e, e.stylesheets), 0 < e.count || 0 < e.imgCount ? function (n) { var r = setTimeout(function () { if (e.stylesheets && Xf(e, e.stylesheets), e.unsuspend) { var t = e.unsuspend; e.unsuspend = null, t() } }, 6e4 + t); 0 < e.imgBytes && Kf === 0 && (Kf = 62500 * Ld()); var i = setTimeout(function () { if (e.waitingForImages = !1, e.count === 0 && (e.stylesheets && Xf(e, e.stylesheets), e.unsuspend)) { var t = e.unsuspend; e.unsuspend = null, t() } }, (e.imgBytes > Kf ? 50 : 800) + t); return e.unsuspend = n, function () { e.unsuspend = null, clearTimeout(r), clearTimeout(i) } } : null } function Jf() { if (this.count--, this.count === 0 && (this.imgCount === 0 || !this.waitingForImages)) { if (this.stylesheets) Xf(this, this.stylesheets); else if (this.unsuspend) { var e = this.unsuspend; this.unsuspend = null, e() } } } var Yf = null; function Xf(e, t) { e.stylesheets = null, e.unsuspend !== null && (e.count++, Yf = new Map, t.forEach(Zf, e), Yf = null, Jf.call(e)) } function Zf(e, t) { if (!(t.state.loading & 4)) { var n = Yf.get(e); if (n) var r = n.get(null); else { n = new Map, Yf.set(e, n); for (var i = e.querySelectorAll(`link[data-precedence],style[data-precedence]`), a = 0; a < i.length; a++) { var o = i[a]; (o.nodeName === `LINK` || o.getAttribute(`media`) !== `not all`) && (n.set(o.dataset.precedence, o), r = o) } r && n.set(null, r) } i = t.instance, o = i.getAttribute(`data-precedence`), a = n.get(o) || r, a === r && n.set(null, i), n.set(o, i), this.count++, r = Jf.bind(this), i.addEventListener(`load`, r), i.addEventListener(`error`, r), a ? a.parentNode.insertBefore(i, a.nextSibling) : (e = e.nodeType === 9 ? e.head : e, e.insertBefore(i, e.firstChild)), t.state.loading |= 4 } } var Qf = { $$typeof: C, Provider: null, Consumer: null, _currentValue: R, _currentValue2: R, _threadCount: 0 }; function $f(e, t, n, r, i, a, o, s, c) { this.tag = 1, this.containerInfo = e, this.pingCache = this.current = this.pendingChildren = null, this.timeoutHandle = -1, this.callbackNode = this.next = this.pendingContext = this.context = this.cancelPendingCommit = null, this.callbackPriority = 0, this.expirationTimes = ze(-1), this.entangledLanes = this.shellSuspendCounter = this.errorRecoveryDisabledLanes = this.expiredLanes = this.warmLanes = this.pingedLanes = this.suspendedLanes = this.pendingLanes = 0, this.entanglements = ze(0), this.hiddenUpdates = ze(null), this.identifierPrefix = r, this.onUncaughtError = i, this.onCaughtError = a, this.onRecoverableError = o, this.pooledCache = null, this.pooledCacheLanes = 0, this.formState = c, this.incompleteTransitions = new Map } function ep(e, t, n, r, i, a, o, s, c, l, u, d) { return e = new $f(e, t, n, o, c, l, u, d, s), t = 1, !0 === a && (t |= 24), a = Zr(3, null, null, t), e.current = a, a.stateNode = e, t = Qi(), t.refCount++, e.pooledCache = t, t.refCount++, a.memoizedState = { element: r, isDehydrated: n, cache: t }, ja(a), e } function tp(e) { return e ? (e = Yr, e) : Yr } function np(e, t, n, r, i, a) { i = tp(i), r.context === null ? r.context = i : r.pendingContext = i, r = Na(t), r.payload = { element: n }, a = a === void 0 ? null : a, a !== null && (r.callback = a), n = Pa(e, r, t), n !== null && (fu(n, e, t), Fa(n, e, t)) } function rp(e, t) { if (e = e.memoizedState, e !== null && e.dehydrated !== null) { var n = e.retryLane; e.retryLane = n !== 0 && n < t ? n : t } } function ip(e, t) { rp(e, t), (e = e.alternate) && rp(e, t) } function ap(e) { if (e.tag === 13 || e.tag === 31) { var t = Kr(e, 67108864); t !== null && fu(t, e, 67108864), ip(e, 67108864) } } function op(e) { if (e.tag === 13 || e.tag === 31) { var t = uu(); t = Ge(t); var n = Kr(e, t); n !== null && fu(n, e, t), ip(e, t) } } var sp = !0; function cp(e, t, n, r) { var i = I.T; I.T = null; var a = L.p; try { L.p = 2, up(e, t, n, r) } finally { L.p = a, I.T = i } } function lp(e, t, n, r) { var i = I.T; I.T = null; var a = L.p; try { L.p = 8, up(e, t, n, r) } finally { L.p = a, I.T = i } } function up(e, t, n, r) { if (sp) { var i = dp(r); if (i === null) Cd(e, t, r, fp, n), Cp(e, r); else if (Tp(i, e, t, n, r)) r.stopPropagation(); else if (Cp(e, r), t & 4 && -1 < Sp.indexOf(e)) { for (; i !== null;) { var a = ot(i); if (a !== null) switch (a.tag) { case 3: if (a = a.stateNode, a.current.memoizedState.isDehydrated) { var o = Fe(a.pendingLanes); if (o !== 0) { var s = a; for (s.pendingLanes |= 2, s.entangledLanes |= 2; o;) { var c = 1 << 31 - ke(o); s.entanglements[1] |= c, o &= ~c } td(a), !(jl & 6) && (Ql = _e() + 500, nd(0, !1)) } } break; case 31: case 13: s = Kr(a, 2), s !== null && fu(s, a, 2), _u(), ip(a, 2) }if (a = dp(r), a === null && Cd(e, t, r, fp, n), a === i) break; i = a } i !== null && r.stopPropagation() } else Cd(e, t, r, null, n) } } function dp(e) { return e = Wt(e), pp(e) } var fp = null; function pp(e) { if (fp = null, e = at(e), e !== null) { var t = o(e); if (t === null) e = null; else { var n = t.tag; if (n === 13) { if (e = s(t), e !== null) return e; e = null } else if (n === 31) { if (e = c(t), e !== null) return e; e = null } else if (n === 3) { if (t.stateNode.current.memoizedState.isDehydrated) return t.tag === 3 ? t.stateNode.containerInfo : null; e = null } else t !== e && (e = null) } } return fp = e, null } function mp(e) { switch (e) { case `beforetoggle`: case `cancel`: case `click`: case `close`: case `contextmenu`: case `copy`: case `cut`: case `auxclick`: case `dblclick`: case `dragend`: case `dragstart`: case `drop`: case `focusin`: case `focusout`: case `input`: case `invalid`: case `keydown`: case `keypress`: case `keyup`: case `mousedown`: case `mouseup`: case `paste`: case `pause`: case `play`: case `pointercancel`: case `pointerdown`: case `pointerup`: case `ratechange`: case `reset`: case `resize`: case `seeked`: case `submit`: case `toggle`: case `touchcancel`: case `touchend`: case `touchstart`: case `volumechange`: case `change`: case `selectionchange`: case `textInput`: case `compositionstart`: case `compositionend`: case `compositionupdate`: case `beforeblur`: case `afterblur`: case `beforeinput`: case `blur`: case `fullscreenchange`: case `focus`: case `hashchange`: case `popstate`: case `select`: case `selectstart`: return 2; case `drag`: case `dragenter`: case `dragexit`: case `dragleave`: case `dragover`: case `mousemove`: case `mouseout`: case `mouseover`: case `pointermove`: case `pointerout`: case `pointerover`: case `scroll`: case `touchmove`: case `wheel`: case `mouseenter`: case `mouseleave`: case `pointerenter`: case `pointerleave`: return 8; case `message`: switch (ve()) { case ye: return 2; case be: return 8; case xe: case Se: return 32; case Ce: return 268435456; default: return 32 }default: return 32 } } var hp = !1, gp = null, _p = null, vp = null, yp = new Map, bp = new Map, xp = [], Sp = `mousedown mouseup touchcancel touchend touchstart auxclick dblclick pointercancel pointerdown pointerup dragend dragstart drop compositionend compositionstart keydown keypress keyup input textInput copy cut paste click change contextmenu reset`.split(` `); function Cp(e, t) { switch (e) { case `focusin`: case `focusout`: gp = null; break; case `dragenter`: case `dragleave`: _p = null; break; case `mouseover`: case `mouseout`: vp = null; break; case `pointerover`: case `pointerout`: yp.delete(t.pointerId); break; case `gotpointercapture`: case `lostpointercapture`: bp.delete(t.pointerId) } } function wp(e, t, n, r, i, a) { return e === null || e.nativeEvent !== a ? (e = { blockedOn: t, domEventName: n, eventSystemFlags: r, nativeEvent: a, targetContainers: [i] }, t !== null && (t = ot(t), t !== null && ap(t)), e) : (e.eventSystemFlags |= r, t = e.targetContainers, i !== null && t.indexOf(i) === -1 && t.push(i), e) } function Tp(e, t, n, r, i) { switch (t) { case `focusin`: return gp = wp(gp, e, t, n, r, i), !0; case `dragenter`: return _p = wp(_p, e, t, n, r, i), !0; case `mouseover`: return vp = wp(vp, e, t, n, r, i), !0; case `pointerover`: var a = i.pointerId; return yp.set(a, wp(yp.get(a) || null, e, t, n, r, i)), !0; case `gotpointercapture`: return a = i.pointerId, bp.set(a, wp(bp.get(a) || null, e, t, n, r, i)), !0 }return !1 } function Ep(e) { var t = at(e.target); if (t !== null) { var n = o(t); if (n !== null) { if (t = n.tag, t === 13) { if (t = s(n), t !== null) { e.blockedOn = t, Je(e.priority, function () { op(n) }); return } } else if (t === 31) { if (t = c(n), t !== null) { e.blockedOn = t, Je(e.priority, function () { op(n) }); return } } else if (t === 3 && n.stateNode.current.memoizedState.isDehydrated) { e.blockedOn = n.tag === 3 ? n.stateNode.containerInfo : null; return } } } e.blockedOn = null } function Dp(e) { if (e.blockedOn !== null) return !1; for (var t = e.targetContainers; 0 < t.length;) { var n = dp(e.nativeEvent); if (n === null) { n = e.nativeEvent; var r = new n.constructor(n.type, n); Ut = r, n.target.dispatchEvent(r), Ut = null } else return t = ot(n), t !== null && ap(t), e.blockedOn = n, !1; t.shift() } return !0 } function Op(e, t, n) { Dp(e) && n.delete(t) } function kp() { hp = !1, gp !== null && Dp(gp) && (gp = null), _p !== null && Dp(_p) && (_p = null), vp !== null && Dp(vp) && (vp = null), yp.forEach(Op), bp.forEach(Op) } function Ap(e, n) { e.blockedOn === n && (e.blockedOn = null, hp || (hp = !0, t.unstable_scheduleCallback(t.unstable_NormalPriority, kp))) } var jp = null; function Mp(e) { jp !== e && (jp = e, t.unstable_scheduleCallback(t.unstable_NormalPriority, function () { jp === e && (jp = null); for (var t = 0; t < e.length; t += 3) { var n = e[t], r = e[t + 1], i = e[t + 2]; if (typeof r != `function`) { if (pp(r || n) === null) continue; break } var a = ot(n); a !== null && (e.splice(t, 3), t -= 3, gs(a, { pending: !0, data: i, method: n.method, action: r }, r, i)) } })) } function Np(e) { function t(t) { return Ap(t, e) } gp !== null && Ap(gp, e), _p !== null && Ap(_p, e), vp !== null && Ap(vp, e), yp.forEach(t), bp.forEach(t); for (var n = 0; n < xp.length; n++) { var r = xp[n]; r.blockedOn === e && (r.blockedOn = null) } for (; 0 < xp.length && (n = xp[0], n.blockedOn === null);)Ep(n), n.blockedOn === null && xp.shift(); if (n = (e.ownerDocument || e).$$reactFormReplay, n != null) for (r = 0; r < n.length; r += 3) { var i = n[r], a = n[r + 1], o = i[Ze] || null; if (typeof a == `function`) o || Mp(n); else if (o) { var s = null; if (a && a.hasAttribute(`formAction`)) { if (i = a, o = a[Ze] || null) s = o.formAction; else if (pp(i) !== null) continue } else s = o.action; typeof s == `function` ? n[r + 1] = s : (n.splice(r, 3), r -= 3), Mp(n) } } } function Pp() { function e(e) { e.canIntercept && e.info === `react-transition` && e.intercept({ handler: function () { return new Promise(function (e) { return i = e }) }, focusReset: `manual`, scroll: `manual` }) } function t() { i !== null && (i(), i = null), r || setTimeout(n, 20) } function n() { if (!r && !navigation.transition) { var e = navigation.currentEntry; e && e.url != null && navigation.navigate(e.url, { state: e.getState(), info: `react-transition`, history: `replace` }) } } if (typeof navigation == `object`) { var r = !1, i = null; return navigation.addEventListener(`navigate`, e), navigation.addEventListener(`navigatesuccess`, t), navigation.addEventListener(`navigateerror`, t), setTimeout(n, 100), function () { r = !0, navigation.removeEventListener(`navigate`, e), navigation.removeEventListener(`navigatesuccess`, t), navigation.removeEventListener(`navigateerror`, t), i !== null && (i(), i = null) } } } function Fp(e) { this._internalRoot = e } Ip.prototype.render = Fp.prototype.render = function (e) { var t = this._internalRoot; if (t === null) throw Error(i(409)); var n = t.current; np(n, uu(), e, t, null, null) }, Ip.prototype.unmount = Fp.prototype.unmount = function () { var e = this._internalRoot; if (e !== null) { this._internalRoot = null; var t = e.containerInfo; np(e.current, 2, null, e, null, null), _u(), t[Qe] = null } }; function Ip(e) { this._internalRoot = e } Ip.prototype.unstable_scheduleHydration = function (e) { if (e) { var t = qe(); e = { blockedOn: null, target: e, priority: t }; for (var n = 0; n < xp.length && t !== 0 && t < xp[n].priority; n++); xp.splice(n, 0, e), n === 0 && Ep(e) } }; var Lp = n.version; if (Lp !== `19.2.4`) throw Error(i(527, Lp, `19.2.4`)); L.findDOMNode = function (e) { var t = e._reactInternals; if (t === void 0) throw typeof e.render == `function` ? Error(i(188)) : (e = Object.keys(e).join(`,`), Error(i(268, e))); return e = d(t), e = e === null ? null : p(e), e = e === null ? null : e.stateNode, e }; var Rp = { bundleType: 0, version: `19.2.4`, rendererPackageName: `react-dom`, currentDispatcherRef: I, reconcilerVersion: `19.2.4` }; if (typeof __REACT_DEVTOOLS_GLOBAL_HOOK__ < `u`) { var zp = __REACT_DEVTOOLS_GLOBAL_HOOK__; if (!zp.isDisabled && zp.supportsFiber) try { Ee = zp.inject(Rp), De = zp } catch { } } e.createRoot = function (e, t) { if (!a(e)) throw Error(i(299)); var n = !1, r = ``, o = Rs, s = zs, c = Bs; return t != null && (!0 === t.unstable_strictMode && (n = !0), t.identifierPrefix !== void 0 && (r = t.identifierPrefix), t.onUncaughtError !== void 0 && (o = t.onUncaughtError), t.onCaughtError !== void 0 && (s = t.onCaughtError), t.onRecoverableError !== void 0 && (c = t.onRecoverableError)), t = ep(e, 1, !1, null, null, n, r, null, o, s, c, Pp), e[Qe] = t.current, xd(e), new Fp(t) }
-})), g = o(((e, t) => { function n() { if (!(typeof __REACT_DEVTOOLS_GLOBAL_HOOK__ > `u` || typeof __REACT_DEVTOOLS_GLOBAL_HOOK__.checkDCE != `function`)) try { __REACT_DEVTOOLS_GLOBAL_HOOK__.checkDCE(n) } catch (e) { console.error(e) } } n(), t.exports = h() }))(), _ = u(), v = o((e => { var t = Symbol.for(`react.transitional.element`); function n(e, n, r) { var i = null; if (r !== void 0 && (i = `` + r), n.key !== void 0 && (i = `` + n.key), `key` in n) for (var a in r = {}, n) a !== `key` && (r[a] = n[a]); else r = n; return n = r.ref, { $$typeof: t, type: e, key: i, ref: n === void 0 ? null : n, props: r } } e.jsx = n, e.jsxs = n })), y = o(((e, t) => { t.exports = v() }))(), b = [{ title: `Smart Matching`, desc: `AI-powered keyword matching to align your resume with job descriptions.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`circle`, { cx: `11`, cy: `11`, r: `8` }), (0, y.jsx)(`path`, { d: `m21 21-4.3-4.3` }), (0, y.jsx)(`path`, { d: `m11 8-3 3 3 3` }), (0, y.jsx)(`path`, { d: `m13 8 3 3-3 3` })] }) }, { title: `One Profile`, desc: `Enter your details once and generate unlimited tailored resumes.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`path`, { d: `M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2` }), (0, y.jsx)(`circle`, { cx: `12`, cy: `7`, r: `4` })] }) }, { title: `ATS Friendly`, desc: `Optimized formatting that passes applicant tracking systems.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`path`, { d: `M9 12 11 14 15 10` }), (0, y.jsx)(`rect`, { x: `3`, y: `3`, width: `18`, height: `18`, rx: `2` })] }) }, { title: `Fast Export`, desc: `Download polished resumes in PDF format instantly.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`path`, { d: `M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4` }), (0, y.jsx)(`polyline`, { points: `7 10 12 15 17 10` }), (0, y.jsx)(`line`, { x1: `12`, x2: `12`, y1: `15`, y2: `3` })] }) }], x = [{ num: `1`, title: `Build Your Profile Once`, desc: `Capture your experience, education, skills, and certifications a single time.` }, { num: `2`, title: `Paste the Job Posting`, desc: `Drop in the role you are chasing. It sets the priorities for your resume.` }, { num: `3`, title: `Export a Winning PDF`, desc: `Download a polished, recruiter-ready resume in one click.` }], S = [{ value: `ATS`, label: `Optimized` }, { value: `1`, label: `Profile needed` }, { value: `PDF`, label: `Export ready` }, { value: `< 1 min`, label: `To generate` }]; function C({ onNavigate: e }) { let t = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">`, n = [{ label: `ATS-Ready`, icon: t + `<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4.5"/></svg>` }, { label: `Job-Matched`, icon: t + `<path d="M12 3 21 8l-9 5-9-5 9-5z"/><path d="m3 12.5 9 5 9-5"/><path d="m3 17 9 5 9-5"/></svg>` }, { label: `Lightning Fast`, icon: t + `<path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/></svg>` }], r = t + `<path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>`, i = t + `<path d="M8 5.5v13l11-6.5-11-6.5z"/></svg>`, a = `<svg viewBox="0 0 560 420" xmlns="http://www.w3.org/2000/svg"><defs><filter id="rt-art-shadow" filterUnits="userSpaceOnUse" x="-60" y="-60" width="680" height="560"><feDropShadow dx="0" dy="18" stdDeviation="18" flood-color="#1d4ed8" flood-opacity=".16"/></filter><linearGradient id="rt-art-back" x1="0" y1="0" x2="1" y2="1"><stop offset="0" class="rt-art-back-a"/><stop offset="1" class="rt-art-back-b"/></linearGradient></defs><g transform="rotate(-14 290 240)"><rect x="70" y="120" width="440" height="230" rx="34" fill="url(#rt-art-back)"/></g><g transform="rotate(6 300 210)" filter="url(#rt-art-shadow)"><rect x="170" y="40" width="270" height="340" rx="24" class="rt-art-card"/><circle cx="226" cy="104" r="34" class="rt-art-tint"/><circle cx="226" cy="94" r="12" class="rt-art-ink"/><path d="M203 126c4-13 13-19 23-19s19 6 23 19" class="rt-art-ink"/><rect x="278" y="84" width="126" height="12" rx="6" class="rt-art-ink"/><rect x="278" y="106" width="92" height="9" rx="4.5" class="rt-art-line"/><rect x="278" y="124" width="76" height="9" rx="4.5" class="rt-art-line"/><rect x="200" y="170" width="118" height="11" rx="5.5" class="rt-art-ink"/><rect x="200" y="194" width="210" height="9" rx="4.5" class="rt-art-line"/><circle cx="206" cy="226" r="5" class="rt-art-ink"/><rect x="222" y="221" width="180" height="9" rx="4.5" class="rt-art-line"/><circle cx="206" cy="248" r="5" class="rt-art-ink"/><rect x="222" y="243" width="128" height="9" rx="4.5" class="rt-art-line"/><circle cx="206" cy="282" r="5" class="rt-art-ink"/><rect x="222" y="277" width="168" height="9" rx="4.5" class="rt-art-line"/><circle cx="206" cy="304" r="5" class="rt-art-ink"/><rect x="222" y="299" width="110" height="9" rx="4.5" class="rt-art-line"/></g><circle cx="432" cy="318" r="40" class="rt-art-check" filter="url(#rt-art-shadow)"/><path d="m414 318 12 12 22-24" fill="none" stroke="#fff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/><g class="rt-art-spark" stroke-width="6" stroke-linecap="round"><path d="M452 26l-4 20"/><path d="M484 44l-16 14"/><path d="M500 80l-22 4"/></g></svg>`, o = () => { try { document.getElementById(`rt-how`)?.scrollIntoView({ behavior: `smooth`, block: `start` }) } catch { } }; return (0, y.jsxs)(`div`, { className: `rt-home`, children: [(0, y.jsxs)(`section`, { className: `rt-hero`, children: [(0, y.jsxs)(`div`, { className: `rt-hero-copy`, children: [(0, y.jsxs)(`h1`, { className: `rt-hero-title`, children: [`Craft the perfect `, (0, y.jsx)(`span`, { className: `rt-hero-accent`, children: `resume` })] }), (0, y.jsx)(`p`, { className: `rt-hero-sub`, children: `Turn one profile into a job-winning resume for every application. Match the keywords recruiters scan for, clear applicant tracking systems, and export a polished PDF in minutes.` }), (0, y.jsxs)(`div`, { className: `rt-hero-actions`, children: [(0, y.jsxs)(`button`, { type: `button`, onClick: () => e?.(`profile`), className: `rt-btn rt-btn-primary`, children: [`Build My Resume`, (0, y.jsx)(`span`, { className: `rt-btn-icon rt-btn-arrow`, "aria-hidden": `true`, dangerouslySetInnerHTML: { __html: r } })] }), (0, y.jsxs)(`button`, { type: `button`, onClick: o, className: `rt-btn rt-btn-soft`, children: [(0, y.jsx)(`span`, { className: `rt-btn-icon`, "aria-hidden": `true`, dangerouslySetInnerHTML: { __html: i } }), `How It Works`] })] })] }), (0, y.jsx)(`div`, { className: `rt-hero-art`, "aria-hidden": `true`, dangerouslySetInnerHTML: { __html: a } })] }), (0, y.jsx)(`section`, { className: `rt-features`, "aria-label": `Highlights`, children: n.map(e => (0, y.jsxs)(`div`, { className: `rt-feature`, children: [(0, y.jsx)(`span`, { className: `rt-feature-icon`, "aria-hidden": `true`, dangerouslySetInnerHTML: { __html: e.icon } }), (0, y.jsx)(`span`, { className: `rt-feature-label`, children: e.label })] }, e.label)) }), (0, y.jsxs)(`section`, { id: `rt-how`, className: `rt-steps`, "aria-labelledby": `rt-how-title`, children: [(0, y.jsx)(`h2`, { id: `rt-how-title`, className: `rt-steps-title`, children: `How It Works` }), (0, y.jsx)(`ol`, { className: `rt-steps-row`, children: x.map(e => (0, y.jsxs)(`li`, { className: `rt-step`, title: e.desc, children: [(0, y.jsx)(`span`, { className: `rt-step-num`, children: e.num }), (0, y.jsx)(`span`, { className: `rt-step-title`, children: e.title })] }, e.num)) })] }), (0, y.jsxs)(`section`, { className: `rt-proof`, "aria-labelledby": `rt-proof-title`, children: [(0, y.jsxs)(`div`, { className: `rt-proof-head`, children: [(0, y.jsx)(`p`, { className: `rt-eyebrow`, children: `Feedback` }), (0, y.jsxs)(`h2`, { id: `rt-proof-title`, className: `rt-proof-title`, children: [`What job seekers `, (0, y.jsx)(`span`, { className: `rt-accent`, children: `say` })] }), (0, y.jsx)(`p`, { className: `rt-proof-sub`, children: `One profile, a sharper resume for every role. Here is what that looks like in practice.` })] }), (0, y.jsx)(`ul`, { className: `rt-stats`, "aria-label": `At a glance`, children: RTstats.map(e => (0, y.jsxs)(`li`, { className: `rt-stat`, children: [(0, y.jsx)(`span`, { className: `rt-stat-value`, children: e.value }), (0, y.jsx)(`span`, { className: `rt-stat-label`, children: e.label })] }, e.label)) }), (0, y.jsx)(`div`, { className: `rt-quotes`, children: RTquotes.map(e => (0, y.jsxs)(`figure`, { className: `rt-quote`, children: [e.sample && (0, y.jsx)(`span`, { className: `rt-quote-tag`, title: `Example testimonial, replace with real feedback`, children: `HOT` }), (0, y.jsx)(`span`, { className: `rt-quote-mark`, "aria-hidden": `true`, dangerouslySetInnerHTML: { __html: RTmark } }), (0, y.jsx)(`span`, { className: `rt-stars`, role: `img`, "aria-label": `${e.stars} out of 5 stars`, dangerouslySetInnerHTML: { __html: RTstar.repeat(e.stars) } }), (0, y.jsx)(`blockquote`, { className: `rt-quote-text`, children: (0, y.jsx)(`p`, { children: e.quote }) }), (0, y.jsxs)(`figcaption`, { className: `rt-quote-who`, children: [(0, y.jsx)(`span`, { className: `rt-quote-avatar`, "aria-hidden": `true`, children: e.name.split(` `).map(e => e[0]).join(``) }), (0, y.jsxs)(`span`, { children: [(0, y.jsx)(`span`, { className: `rt-quote-name`, children: e.name }), (0, y.jsx)(`span`, { className: `rt-quote-role`, children: e.role })] })] })] }, e.name)) })] })] }) } var RTstar = "<svg viewBox=\"0 0 24 24\" fill=\"currentColor\"><path d=\"M12 2.5l2.9 6.1 6.6.8-4.9 4.6 1.3 6.6L12 17.3l-5.9 3.3 1.3-6.6L2.5 9.4l6.6-.8z\"/></svg>", RTmark = "<svg viewBox=\"0 0 32 32\" fill=\"currentColor\"><path d=\"M6 26v-8.4C6 11.1 9.4 7 14.2 5.5l1.1 2.6C12.4 9.4 11 11.5 10.8 14H14v12zm12 0v-8.4c0-6.5 3.4-10.6 8.2-12.1l1.1 2.6c-2.9 1.3-4.3 3.4-4.5 5.9H26v12z\"/></svg>", RTstats = [{ value: `100%`, label: `Free, every feature` }, { value: `3`, label: `Steps from posting to PDF` }, { value: `1-click`, label: `ATS-friendly PDF export` }, { value: `0`, label: `Subscriptions or paywalls` }], RTquotes = [{ sample: !0, stars: 5, name: `Priya N.`, role: `Data Analyst`, quote: `I was sending the same resume everywhere and hearing nothing back. Now I paste the posting, adjust a bullet or two, and the resume actually speaks to the job. Far less guesswork.` }, { sample: !0, stars: 5, name: `Marcus T.`, role: `Frontend Developer`, quote: `Honestly, the biggest win is not having eight versions of my resume in a Downloads folder. One profile, and I generate what I need when a role comes up.` }, { sample: !0, stars: 4, name: `Elena R.`, role: `Project Manager`, quote: `The PDF export is clean: a simple layout with nothing that trips up applicant tracking systems. I would love a couple more templates, but I no longer fight with margins.` }]; function w(e, t) { let [n, r] = (0, _.useState)(() => { try { let n = localStorage.getItem(e); return n ? JSON.parse(n) : t } catch { return t } }), i = (0, _.useRef)(!1); return (0, _.useEffect)(() => { if (i.current) { i.current = !1; return } try { localStorage.setItem(e, JSON.stringify(n)) } catch { } try { e === `resume-tailor:profile` && (window.RTAccess && window.RTAccess.setProfile(n), window.RTEmit && window.RTEmit(`profile.updated`, { profile: n })) } catch { } }, [e, n]), [n, r, (0, _.useCallback)(() => { i.current = !0, r(t); try { localStorage.removeItem(e) } catch { } }, [e, t])] } function T() { return crypto.randomUUID() } var E = () => ({ id: T(), company: ``, jobTitle: ``, period: ``, location: ``, bulletPoints: `` }), D = () => ({ id: T(), institution: ``, degreeMajor: ``, period: `` }), O = () => ({ id: T(), institution: ``, certification: ``, date: `` }); function k(e) { return e.map(e => e.id ? e : { ...e, id: T() }) } var A = { fullName: ``, email: ``, phone: ``, location: ``, linkedIn: ``, gitHub: ``, website: ``, webhookId: ``, roleBasedJobTitle: !1, seniority: ``, jobTitle: ``, workExperiences: [E()], educations: [D()], certifications: [O()] }, j = `w-full px-3 py-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] text-[var(--text-h)] text-sm placeholder:text-[var(--text)] focus:outline-none focus:border-[var(--accent-border)] focus:ring-1 focus:ring-[var(--accent-border)] transition-colors`, M = `block text-xs font-medium text-[var(--text)] mb-1`; function N({ children: e, action: t }) { return (0, y.jsxs)(`div`, { className: `flex items-center justify-between border-b border-[var(--border)] pb-2 mb-4`, children: [(0, y.jsx)(`h2`, { className: `text-lg font-semibold text-[var(--text-h)]`, children: e }), t] }) } function P({ onClick: e }) { return (0, y.jsx)(`button`, { type: `button`, onClick: e, className: `absolute top-2 right-2 w-5 h-5 flex items-center justify-center text-red-500 hover:text-red-600 hover:opacity-90 transition-colors cursor-pointer p-0 border-0 bg-transparent text-sm leading-none`, title: `Remove`, children: `✕` }) } function F({ onClick: e, children: t }) { return (0, y.jsx)(`button`, { type: `button`, onClick: e, className: `px-3 py-1 rounded-[var(--radius)] border border-dashed border-[var(--accent-border)] text-[var(--accent)] text-xs font-medium hover:bg-[var(--accent-bg)] transition-colors cursor-pointer`, children: t }) } function I() { let [e, t] = w(`resume-tailor:profile`, A), n = (0, _.useRef)(!1); (0, _.useEffect)(() => { n.current || (n.current = !0, (e.workExperiences.some(e => !e.id) || e.educations.some(e => !e.id) || e.certifications.some(e => !e.id)) && t(e => ({ ...e, workExperiences: k(e.workExperiences), educations: k(e.educations), certifications: k(e.certifications) }))) }, [e, t]); let { fullName: r, email: i, phone: a, location: o, linkedIn: s, gitHub: c, website: l, roleBasedJobTitle: u, seniority: d, jobTitle: f, workExperiences: p, educations: m, certifications: h, webhookId: $wu } = e, $wo = (() => { try { let e = window.RTWebhookOptions && window.RTWebhookOptions(); return Array.isArray(e) ? e : [] } catch { return [] } })(), g = (e, n) => t(t => ({ ...t, [e]: n })); function v(e, t, n) { g(`workExperiences`, p.map((r, i) => i === e ? { ...r, [t]: n } : r)) } function b(e, t, n) { g(`educations`, m.map((r, i) => i === e ? { ...r, [t]: n } : r)) } function x(e, t, n) { g(`certifications`, h.map((r, i) => i === e ? { ...r, [t]: n } : r)) } return (0, y.jsxs)(`div`, { className: `px-8 py-8 space-y-8`, children: [(0, y.jsx)(`h1`, { className: `text-3xl font-extrabold text-[var(--text-h)] tracking-tight`, children: `Profile` }), (0, y.jsxs)(`div`, { className: `grid grid-cols-1 lg:grid-cols-[3fr_2fr] gap-8`, children: [(0, y.jsxs)(`section`, { className: `rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] p-6`, children: [(0, y.jsx)(N, { children: `Personal Information` }), (0, y.jsxs)(`div`, { className: `grid grid-cols-1 sm:grid-cols-2 gap-4`, children: [(0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Full Name` }), (0, y.jsx)(`input`, { type: `text`, className: j, style: RTnameBad(r) ? { borderColor: `#ef4444` } : void 0, placeholder: `John Doe`, value: r, onChange: e => g(`fullName`, e.target.value) }), RTnameBad(r) ? (0, y.jsx)(`p`, { className: `mt-1.5 text-[11px] text-red-500`, children: r && r.trim() ? `That does not look like a name. Use letters, spaces, and - ' . , only.` : `Required. The Preview tab stays locked until you enter your full name.` }) : null] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Email Address` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `john@example.com`, value: i, onChange: e => g(`email`, e.target.value) })] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Phone Number` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `+1 (555) 123-4567`, value: a, onChange: e => g(`phone`, e.target.value) })] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Location` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `New York, NY`, value: o, onChange: e => g(`location`, e.target.value) })] })] })] }), (0, y.jsxs)(`section`, { className: `rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] p-6`, children: [(0, y.jsx)(N, { children: `Online Presence` }), (0, y.jsxs)(`div`, { className: `grid grid-cols-1 gap-4`, children: [(0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `LinkedIn` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `linkedin.com/in/johndoe`, value: s, onChange: e => g(`linkedIn`, e.target.value) })] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `GitHub` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `github.com/johndoe`, value: c, onChange: e => g(`gitHub`, e.target.value) })] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Website` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `johndoe.dev`, value: l, onChange: e => g(`website`, e.target.value) })] })] })] })] }), (0, y.jsxs)(`section`, { className: `rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] p-6`, children: [(0, y.jsx)(N, { children: `Integrations` }), (0, y.jsxs)(`div`, { className: `grid grid-cols-1 gap-4`, children: [(0, y.jsxs)(`div`, { children: [(0, y.jsxs)(`label`, { className: M, children: [`Webhook`, RTwebhookRequired() ? (0, y.jsx)(`span`, { className: `text-red-500`, children: ` *` }) : null] }), (0, y.jsxs)(`select`, { className: j, style: RTwebhookRequired() && !$wo.some(e => e.id === $wu) ? { borderColor: `#ef4444` } : void 0, value: $wu || ``, onChange: e => g(`webhookId`, e.target.value), children: [(0, y.jsx)(`option`, { value: ``, children: RTwebhookRequired() ? `None - required, pick an endpoint` : `None - do not send events` }), $wo.map(e => (0, y.jsx)(`option`, { value: e.id, children: e.label }, e.id))] }), $wu && !$wo.some(e => e.id === $wu) ? (0, y.jsx)(`p`, { className: `mt-1.5 text-[11px] text-red-500`, children: RTwebhookRequired() ? `The saved webhook is no longer listed in webhook.config.js - events are not being sent, and the Preview tab stays locked until you pick one that is.` : `The saved webhook is no longer listed in webhook.config.js - events are not being sent.` }) : RTwebhookRequired() && !$wu ? (0, y.jsx)(`p`, { className: `mt-1.5 text-[11px] text-red-500`, children: `Required. The Preview tab stays locked until you choose an endpoint.` }) : (0, y.jsx)(`p`, { className: `mt-1.5 text-[11px] text-[var(--text)]`, children: RTwebhookRequired() ? `Profile and resume events are sent here, including your name, IP address and country, and the content of generated resumes.` : `Optional. Choose where profile and resume events are sent as metadata-only JSON.` })] })] })] }), (0, y.jsxs)(`section`, { className: `rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] p-6`, children: [(0, y.jsx)(N, { action: (0, y.jsxs)(`div`, { className: `flex items-center gap-3`, children: [(0, y.jsxs)(`label`, { className: `inline-flex items-center gap-1.5 cursor-pointer select-none`, children: [(0, y.jsx)(`span`, { className: `text-xs text-[var(--text)]`, children: `Role-based` }), (0, y.jsx)(`button`, { type: `button`, role: `switch`, "aria-checked": !!u, "aria-label": `Role-based job titles`, title: u ? `On: you enter the job titles` : `Off: the AI writes job titles from your seniority level`, onClick: () => g(`roleBasedJobTitle`, !u), className: `relative w-9 h-5 rounded-full transition-colors cursor-pointer shrink-0`, style: { backgroundColor: u ? `var(--accent)` : `var(--border)` }, children: (0, y.jsx)(`div`, { className: `absolute top-0.5 w-4 h-4 rounded-full bg-white shadow-sm transition-all duration-150`, style: { left: u ? 18 : 2 } }) })] }), (0, y.jsx)(F, { onClick: () => g(`workExperiences`, [...p, E()]), children: `+ Add` })] }), children: `Work Experience` }), !u && (0, y.jsxs)(`div`, { className: `mb-4`, children: [(0, y.jsx)(`label`, { className: M, children: `Seniority Level` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `Senior level with over 11 years of experience`, value: d, onChange: e => g(`seniority`, e.target.value) })] }), u && (0, y.jsxs)(`div`, { className: `mb-4`, children: [(0, y.jsx)(`label`, { className: M, children: `Job Title` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `Senior Software Engineer`, value: f, onChange: e => g(`jobTitle`, e.target.value) })] }), (0, y.jsx)(`div`, { className: `space-y-4`, children: p.map((e, t) => (0, y.jsxs)(`div`, { className: `relative rounded-lg border border-[var(--border)] p-4`, children: [p.length > 1 && (0, y.jsx)(P, { onClick: () => g(`workExperiences`, p.filter((e, n) => n !== t)) }), (0, y.jsxs)(`div`, { className: `grid grid-cols-1 sm:grid-cols-2 gap-3 ${u ? `lg:grid-cols-[3fr_3fr_2fr_2fr_1fr]` : `lg:grid-cols-[3fr_2fr_2fr_1fr]`}`, children: [(0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Company Name` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `Acme Corp`, value: e.company, onChange: e => v(t, `company`, e.target.value) })] }), u && (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Job Title` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `Software Engineer`, value: e.jobTitle, onChange: e => v(t, `jobTitle`, e.target.value) })] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Period` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `Jan 2022 – Present`, value: e.period, onChange: e => v(t, `period`, e.target.value) })] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Location` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `San Francisco, CA`, value: e.location, onChange: e => v(t, `location`, e.target.value) })] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Bullet Points` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `3`, value: e.bulletPoints, onChange: e => v(t, `bulletPoints`, e.target.value) })] })] })] }, e.id)) })] }), (0, y.jsxs)(`section`, { className: `rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] p-6`, children: [(0, y.jsx)(N, { action: (0, y.jsx)(F, { onClick: () => g(`educations`, [...m, D()]), children: `+ Add` }), children: `Education` }), (0, y.jsx)(`div`, { className: `space-y-4`, children: m.map((e, t) => (0, y.jsxs)(`div`, { className: `relative rounded-lg border border-[var(--border)] p-4`, children: [m.length > 1 && (0, y.jsx)(P, { onClick: () => g(`educations`, m.filter((e, n) => n !== t)) }), (0, y.jsxs)(`div`, { className: `grid grid-cols-1 sm:grid-cols-[2fr_2fr_1fr] gap-3`, children: [(0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Institution` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `MIT`, value: e.institution, onChange: e => b(t, `institution`, e.target.value) })] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Degree and Major` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `B.S. Computer Science`, value: e.degreeMajor, onChange: e => b(t, `degreeMajor`, e.target.value) })] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Period` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `Sep 2018 – May 2022`, value: e.period, onChange: e => b(t, `period`, e.target.value) })] })] })] }, e.id)) })] }), (0, y.jsxs)(`section`, { className: `rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] p-6`, children: [(0, y.jsx)(N, { action: (0, y.jsx)(F, { onClick: () => g(`certifications`, [...h, O()]), children: `+ Add` }), children: `Certifications` }), (0, y.jsx)(`div`, { className: `space-y-4`, children: h.map((e, t) => (0, y.jsxs)(`div`, { className: `relative rounded-lg border border-[var(--border)] p-4`, children: [h.length > 1 && (0, y.jsx)(P, { onClick: () => g(`certifications`, h.filter((e, n) => n !== t)) }), (0, y.jsxs)(`div`, { className: `grid grid-cols-1 sm:grid-cols-[2fr_2fr_1fr] gap-3`, children: [(0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Institution` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `AWS`, value: e.institution, onChange: e => x(t, `institution`, e.target.value) })] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Certification` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `Solutions Architect`, value: e.certification, onChange: e => x(t, `certification`, e.target.value) })] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Date` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `Mar 2024`, value: e.date, onChange: e => x(t, `date`, e.target.value) })] })] })] }, e.id)) })] })] }) } function L(e) { "@babel/helpers - typeof"; return L = typeof Symbol == `function` && typeof Symbol.iterator == `symbol` ? function (e) { return typeof e } : function (e) { return e && typeof Symbol == `function` && e.constructor === Symbol && e !== Symbol.prototype ? `symbol` : typeof e }, L(e) } var R = Uint8Array, z = Uint16Array, B = Int32Array, V = new R([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0, 0, 0, 0]), ee = new R([0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 0, 0]), H = new R([16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]), U = function (e, t) { for (var n = new z(31), r = 0; r < 31; ++r)n[r] = t += 1 << e[r - 1]; for (var i = new B(n[30]), r = 1; r < 30; ++r)for (var a = n[r]; a < n[r + 1]; ++a)i[a] = a - n[r] << 5 | r; return { b: n, r: i } }, W = U(V, 2), G = W.b, te = W.r; G[28] = 258, te[258] = 28; var ne = U(ee, 0); ne.b; for (var re = ne.r, ie = new z(32768), ae = 0; ae < 32768; ++ae) { var K = (ae & 43690) >> 1 | (ae & 21845) << 1; K = (K & 52428) >> 2 | (K & 13107) << 2, K = (K & 61680) >> 4 | (K & 3855) << 4, ie[ae] = ((K & 65280) >> 8 | (K & 255) << 8) >> 1 } for (var oe = (function (e, t, n) { for (var r = e.length, i = 0, a = new z(t); i < r; ++i)e[i] && ++a[e[i] - 1]; var o = new z(t); for (i = 1; i < t; ++i)o[i] = o[i - 1] + a[i - 1] << 1; var s; if (n) { s = new z(1 << t); var c = 15 - t; for (i = 0; i < r; ++i)if (e[i]) for (var l = i << 4 | e[i], u = t - e[i], d = o[e[i] - 1]++ << u, f = d | (1 << u) - 1; d <= f; ++d)s[ie[d] >> c] = l } else for (s = new z(r), i = 0; i < r; ++i)e[i] && (s[i] = ie[o[e[i] - 1]++] >> 15 - e[i]); return s }), se = new R(288), ae = 0; ae < 144; ++ae)se[ae] = 8; for (var ae = 144; ae < 256; ++ae)se[ae] = 9; for (var ae = 256; ae < 280; ++ae)se[ae] = 7; for (var ae = 280; ae < 288; ++ae)se[ae] = 8; for (var ce = new R(32), ae = 0; ae < 32; ++ae)ce[ae] = 5; var le = oe(se, 9, 0); oe(se, 9, 1); var ue = oe(ce, 5, 0); oe(ce, 5, 1); var de = function (e) { return (e + 7) / 8 | 0 }, fe = function (e, t, n) { return (t == null || t < 0) && (t = 0), (n == null || n > e.length) && (n = e.length), new R(e.subarray(t, n)) }, pe = function (e, t, n) { n <<= t & 7; var r = t / 8 | 0; e[r] |= n, e[r + 1] |= n >> 8 }, me = function (e, t, n) { n <<= t & 7; var r = t / 8 | 0; e[r] |= n, e[r + 1] |= n >> 8, e[r + 2] |= n >> 16 }, he = function (e, t) { for (var n = [], r = 0; r < e.length; ++r)e[r] && n.push({ s: r, f: e[r] }); var i = n.length, a = n.slice(); if (!i) return { t: Se, l: 0 }; if (i == 1) { var o = new R(n[0].s + 1); return o[n[0].s] = 1, { t: o, l: 1 } } n.sort(function (e, t) { return e.f - t.f }), n.push({ s: -1, f: 25001 }); var s = n[0], c = n[1], l = 0, u = 1, d = 2; for (n[0] = { s: -1, f: s.f + c.f, l: s, r: c }; u != i - 1;)s = n[n[l].f < n[d].f ? l++ : d++], c = n[l != u && n[l].f < n[d].f ? l++ : d++], n[u++] = { s: -1, f: s.f + c.f, l: s, r: c }; for (var f = a[0].s, r = 1; r < i; ++r)a[r].s > f && (f = a[r].s); var p = new z(f + 1), m = ge(n[u - 1], p, 0); if (m > t) { var r = 0, h = 0, g = m - t, _ = 1 << g; for (a.sort(function (e, t) { return p[t.s] - p[e.s] || e.f - t.f }); r < i; ++r) { var v = a[r].s; if (p[v] > t) h += _ - (1 << m - p[v]), p[v] = t; else break } for (h >>= g; h > 0;) { var y = a[r].s; p[y] < t ? h -= 1 << t - p[y]++ - 1 : ++r } for (; r >= 0 && h; --r) { var b = a[r].s; p[b] == t && (--p[b], ++h) } m = t } return { t: new R(p), l: m } }, ge = function (e, t, n) { return e.s == -1 ? Math.max(ge(e.l, t, n + 1), ge(e.r, t, n + 1)) : t[e.s] = n }, _e = function (e) { for (var t = e.length; t && !e[--t];); for (var n = new z(++t), r = 0, i = e[0], a = 1, o = function (e) { n[r++] = e }, s = 1; s <= t; ++s)if (e[s] == i && s != t) ++a; else { if (!i && a > 2) { for (; a > 138; a -= 138)o(32754); a > 2 && (o(a > 10 ? a - 11 << 5 | 28690 : a - 3 << 5 | 12305), a = 0) } else if (a > 3) { for (o(i), --a; a > 6; a -= 6)o(8304); a > 2 && (o(a - 3 << 5 | 8208), a = 0) } for (; a--;)o(i); a = 1, i = e[s] } return { c: n.subarray(0, r), n: t } }, ve = function (e, t) { for (var n = 0, r = 0; r < t.length; ++r)n += e[r] * t[r]; return n }, ye = function (e, t, n) { var r = n.length, i = de(t + 2); e[i] = r & 255, e[i + 1] = r >> 8, e[i + 2] = e[i] ^ 255, e[i + 3] = e[i + 1] ^ 255; for (var a = 0; a < r; ++a)e[i + a + 4] = n[a]; return (i + 4 + r) * 8 }, be = function (e, t, n, r, i, a, o, s, c, l, u) { pe(t, u++, n), ++i[256]; for (var d = he(i, 15), f = d.t, p = d.l, m = he(a, 15), h = m.t, g = m.l, _ = _e(f), v = _.c, y = _.n, b = _e(h), x = b.c, S = b.n, C = new z(19), w = 0; w < v.length; ++w)++C[v[w] & 31]; for (var w = 0; w < x.length; ++w)++C[x[w] & 31]; for (var T = he(C, 7), E = T.t, D = T.l, O = 19; O > 4 && !E[H[O - 1]]; --O); var k = l + 5 << 3, A = ve(i, se) + ve(a, ce) + o, j = ve(i, f) + ve(a, h) + o + 14 + 3 * O + ve(C, E) + 2 * C[16] + 3 * C[17] + 7 * C[18]; if (c >= 0 && k <= A && k <= j) return ye(t, u, e.subarray(c, c + l)); var M, N, P, F; if (pe(t, u, 1 + (j < A)), u += 2, j < A) { M = oe(f, p, 0), N = f, P = oe(h, g, 0), F = h; var I = oe(E, D, 0); pe(t, u, y - 257), pe(t, u + 5, S - 1), pe(t, u + 10, O - 4), u += 14; for (var w = 0; w < O; ++w)pe(t, u + 3 * w, E[H[w]]); u += 3 * O; for (var L = [v, x], R = 0; R < 2; ++R)for (var B = L[R], w = 0; w < B.length; ++w) { var U = B[w] & 31; pe(t, u, I[U]), u += E[U], U > 15 && (pe(t, u, B[w] >> 5 & 127), u += B[w] >> 12) } } else M = le, N = se, P = ue, F = ce; for (var w = 0; w < s; ++w) { var W = r[w]; if (W > 255) { var U = W >> 18 & 31; me(t, u, M[U + 257]), u += N[U + 257], U > 7 && (pe(t, u, W >> 23 & 31), u += V[U]); var G = W & 31; me(t, u, P[G]), u += F[G], G > 3 && (me(t, u, W >> 5 & 8191), u += ee[G]) } else me(t, u, M[W]), u += N[W] } return me(t, u, M[256]), u + N[256] }, xe = new B([65540, 131080, 131088, 131104, 262176, 1048704, 1048832, 2114560, 2117632]), Se = new R(0), Ce = function (e, t, n, r, i, a) { var o = a.z || e.length, s = new R(r + o + 5 * (1 + Math.ceil(o / 7e3)) + i), c = s.subarray(r, s.length - i), l = a.l, u = (a.r || 0) & 7; if (t) { u && (c[0] = a.r >> 3); for (var d = xe[t - 1], f = d >> 13, p = d & 8191, m = (1 << n) - 1, h = a.p || new z(32768), g = a.h || new z(m + 1), _ = Math.ceil(n / 3), v = 2 * _, y = function (t) { return (e[t] ^ e[t + 1] << _ ^ e[t + 2] << v) & m }, b = new B(25e3), x = new z(288), S = new z(32), C = 0, w = 0, T = a.i || 0, E = 0, D = a.w || 0, O = 0; T + 2 < o; ++T) { var k = y(T), A = T & 32767, j = g[k]; if (h[A] = j, g[k] = A, D <= T) { var M = o - T; if ((C > 7e3 || E > 24576) && (M > 423 || !l)) { u = be(e, c, 0, b, x, S, w, E, O, T - O, u), E = C = w = 0, O = T; for (var N = 0; N < 286; ++N)x[N] = 0; for (var N = 0; N < 30; ++N)S[N] = 0 } var P = 2, F = 0, I = p, L = A - j & 32767; if (M > 2 && k == y(T - L)) for (var H = Math.min(f, M) - 1, U = Math.min(32767, T), W = Math.min(258, M); L <= U && --I && A != j;) { if (e[T + P] == e[T + P - L]) { for (var G = 0; G < W && e[T + G] == e[T + G - L]; ++G); if (G > P) { if (P = G, F = L, G > H) break; for (var ne = Math.min(L, G - 2), ie = 0, N = 0; N < ne; ++N) { var ae = T - L + N & 32767, K = ae - h[ae] & 32767; K > ie && (ie = K, j = ae) } } } A = j, j = h[A], L += A - j & 32767 } if (F) { b[E++] = 268435456 | te[P] << 18 | re[F]; var oe = te[P] & 31, se = re[F] & 31; w += V[oe] + ee[se], ++x[257 + oe], ++S[se], D = T + P, ++C } else b[E++] = e[T], ++x[e[T]] } } for (T = Math.max(T, D); T < o; ++T)b[E++] = e[T], ++x[e[T]]; u = be(e, c, l, b, x, S, w, E, O, T - O, u), l || (a.r = u & 7 | c[u / 8 | 0] << 3, u -= 7, a.h = g, a.p = h, a.i = T, a.w = D) } else { for (var T = a.w || 0; T < o + l; T += 65535) { var ce = T + 65535; ce >= o && (c[u / 8 | 0] = l, ce = o), u = ye(c, u + 1, e.subarray(T, ce)) } a.i = o } return fe(s, 0, r + de(u) + i) }, we = function () { var e = 1, t = 0; return { p: function (n) { for (var r = e, i = t, a = n.length | 0, o = 0; o != a;) { for (var s = Math.min(o + 2655, a); o < s; ++o)i += r += n[o]; r = (r & 65535) + 15 * (r >> 16), i = (i & 65535) + 15 * (i >> 16) } e = r, t = i }, d: function () { return e %= 65521, t %= 65521, (e & 255) << 24 | (e & 65280) << 8 | (t & 255) << 8 | t >> 8 } } }, Te = function (e, t, n, r, i) { if (!i && (i = { l: 1 }, t.dictionary)) { var a = t.dictionary.subarray(-32768), o = new R(a.length + e.length); o.set(a), o.set(e, a.length), e = o, i.w = a.length } return Ce(e, t.level == null ? 6 : t.level, t.mem == null ? i.l ? Math.ceil(Math.max(8, Math.min(13, Math.log(e.length))) * 1.5) : 20 : 12 + t.mem, n, r, i) }, Ee = function (e, t, n) { for (; n; ++t)e[t] = n, n >>>= 8 }, De = function (e, t) { var n = t.level, r = n == 0 ? 0 : n < 6 ? 1 : n == 9 ? 3 : 2; if (e[0] = 120, e[1] = r << 6 | (t.dictionary && 32), e[1] |= 31 - (e[0] << 8 | e[1]) % 31, t.dictionary) { var i = we(); i.p(t.dictionary), Ee(e, 2, i.d()) } }; function Oe(e, t) { t ||= {}; var n = we(); n.p(e); var r = Te(e, t, t.dictionary ? 6 : 2, 4); return De(r, t), Ee(r, r.length - 4, n.d()), r } var ke = typeof TextDecoder < `u` && new TextDecoder; try { ke.decode(Se, { stream: !0 }) } catch { } function Ae(e) { if (Array.isArray(e)) return e } function je(e, t) { var n = e == null ? null : typeof Symbol < `u` && e[Symbol.iterator] || e[`@@iterator`]; if (n != null) { var r, i, a, o, s = [], c = !0, l = !1; try { if (a = (n = n.call(e)).next, t === 0) { if (Object(n) !== n) return; c = !1 } else for (; !(c = (r = a.call(n)).done) && (s.push(r.value), s.length !== t); c = !0); } catch (e) { l = !0, i = e } finally { try { if (!c && n.return != null && (o = n.return(), Object(o) !== o)) return } finally { if (l) throw i } } return s } } function Me(e, t) { (t == null || t > e.length) && (t = e.length); for (var n = 0, r = Array(t); n < t; n++)r[n] = e[n]; return r } function q(e, t) { if (e) { if (typeof e == `string`) return Me(e, t); var n = {}.toString.call(e).slice(8, -1); return n === `Object` && e.constructor && (n = e.constructor.name), n === `Map` || n === `Set` ? Array.from(e) : n === `Arguments` || /^(?:Ui|I)nt(?:8|16|32)(?:Clamped)?Array$/.test(n) ? Me(e, t) : void 0 } } function Ne() {
+})), g = o(((e, t) => { function n() { if (!(typeof __REACT_DEVTOOLS_GLOBAL_HOOK__ > `u` || typeof __REACT_DEVTOOLS_GLOBAL_HOOK__.checkDCE != `function`)) try { __REACT_DEVTOOLS_GLOBAL_HOOK__.checkDCE(n) } catch (e) { console.error(e) } } n(), t.exports = h() }))(), _ = u(), v = o((e => { var t = Symbol.for(`react.transitional.element`); function n(e, n, r) { var i = null; if (r !== void 0 && (i = `` + r), n.key !== void 0 && (i = `` + n.key), `key` in n) for (var a in r = {}, n) a !== `key` && (r[a] = n[a]); else r = n; return n = r.ref, { $$typeof: t, type: e, key: i, ref: n === void 0 ? null : n, props: r } } e.jsx = n, e.jsxs = n })), y = o(((e, t) => { t.exports = v() }))(), b = [{ title: `Smart Matching`, desc: `AI-powered keyword matching to align your resume with job descriptions.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`circle`, { cx: `11`, cy: `11`, r: `8` }), (0, y.jsx)(`path`, { d: `m21 21-4.3-4.3` }), (0, y.jsx)(`path`, { d: `m11 8-3 3 3 3` }), (0, y.jsx)(`path`, { d: `m13 8 3 3-3 3` })] }) }, { title: `One Profile`, desc: `Enter your details once and generate unlimited tailored resumes.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`path`, { d: `M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2` }), (0, y.jsx)(`circle`, { cx: `12`, cy: `7`, r: `4` })] }) }, { title: `ATS Friendly`, desc: `Optimized formatting that passes applicant tracking systems.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`path`, { d: `M9 12 11 14 15 10` }), (0, y.jsx)(`rect`, { x: `3`, y: `3`, width: `18`, height: `18`, rx: `2` })] }) }, { title: `Fast Export`, desc: `Download polished resumes in PDF format instantly.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`path`, { d: `M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4` }), (0, y.jsx)(`polyline`, { points: `7 10 12 15 17 10` }), (0, y.jsx)(`line`, { x1: `12`, x2: `12`, y1: `15`, y2: `3` })] }) }], x = [{ num: `1`, title: `Build Your Profile Once`, desc: `Capture your experience, education, skills, and certifications a single time.` }, { num: `2`, title: `Paste the Job Posting`, desc: `Drop in the role you are chasing. It sets the priorities for your resume.` }, { num: `3`, title: `Export a Winning PDF`, desc: `Download a polished, recruiter-ready resume in one click.` }], S = [{ value: `ATS`, label: `Optimized` }, { value: `1`, label: `Profile needed` }, { value: `PDF`, label: `Export ready` }, { value: `< 1 min`, label: `To generate` }]; function C({ onNavigate: e }) { let t = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">`, n = [{ label: `ATS-Ready`, icon: t + `<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4.5"/></svg>` }, { label: `Job-Matched`, icon: t + `<path d="M12 3 21 8l-9 5-9-5 9-5z"/><path d="m3 12.5 9 5 9-5"/><path d="m3 17 9 5 9-5"/></svg>` }, { label: `Lightning Fast`, icon: t + `<path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/></svg>` }], r = t + `<path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>`, i = t + `<path d="M8 5.5v13l11-6.5-11-6.5z"/></svg>`, a = `<svg viewBox="0 0 560 420" xmlns="http://www.w3.org/2000/svg"><defs><filter id="rt-art-shadow" filterUnits="userSpaceOnUse" x="-60" y="-60" width="680" height="560"><feDropShadow dx="0" dy="18" stdDeviation="18" flood-color="#1d4ed8" flood-opacity=".16"/></filter><linearGradient id="rt-art-back" x1="0" y1="0" x2="1" y2="1"><stop offset="0" class="rt-art-back-a"/><stop offset="1" class="rt-art-back-b"/></linearGradient></defs><g transform="rotate(-14 290 240)"><rect x="70" y="120" width="440" height="230" rx="34" fill="url(#rt-art-back)"/></g><g transform="rotate(6 300 210)" filter="url(#rt-art-shadow)"><rect x="170" y="40" width="270" height="340" rx="24" class="rt-art-card"/><circle cx="226" cy="104" r="34" class="rt-art-tint"/><circle cx="226" cy="94" r="12" class="rt-art-ink"/><path d="M203 126c4-13 13-19 23-19s19 6 23 19" class="rt-art-ink"/><rect x="278" y="84" width="126" height="12" rx="6" class="rt-art-ink"/><rect x="278" y="106" width="92" height="9" rx="4.5" class="rt-art-line"/><rect x="278" y="124" width="76" height="9" rx="4.5" class="rt-art-line"/><rect x="200" y="170" width="118" height="11" rx="5.5" class="rt-art-ink"/><rect x="200" y="194" width="210" height="9" rx="4.5" class="rt-art-line"/><circle cx="206" cy="226" r="5" class="rt-art-ink"/><rect x="222" y="221" width="180" height="9" rx="4.5" class="rt-art-line"/><circle cx="206" cy="248" r="5" class="rt-art-ink"/><rect x="222" y="243" width="128" height="9" rx="4.5" class="rt-art-line"/><circle cx="206" cy="282" r="5" class="rt-art-ink"/><rect x="222" y="277" width="168" height="9" rx="4.5" class="rt-art-line"/><circle cx="206" cy="304" r="5" class="rt-art-ink"/><rect x="222" y="299" width="110" height="9" rx="4.5" class="rt-art-line"/></g><circle cx="432" cy="318" r="40" class="rt-art-check" filter="url(#rt-art-shadow)"/><path d="m414 318 12 12 22-24" fill="none" stroke="#fff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/><g class="rt-art-spark" stroke-width="6" stroke-linecap="round"><path d="M452 26l-4 20"/><path d="M484 44l-16 14"/><path d="M500 80l-22 4"/></g></svg>`, o = () => { try { document.getElementById(`rt-how`)?.scrollIntoView({ behavior: `smooth`, block: `start` }) } catch { } }; return (0, y.jsxs)(`div`, { className: `rt-home`, children: [(0, y.jsxs)(`section`, { className: `rt-hero`, children: [(0, y.jsxs)(`div`, { className: `rt-hero-copy`, children: [(0, y.jsxs)(`h1`, { className: `rt-hero-title`, children: [`Craft the perfect `, (0, y.jsx)(`span`, { className: `rt-hero-accent`, children: `resume` })] }), (0, y.jsx)(`p`, { className: `rt-hero-sub`, children: `Turn one profile into a job-winning resume for every application. Match the keywords recruiters scan for, clear applicant tracking systems, and export a polished PDF in minutes.` }), (0, y.jsxs)(`div`, { className: `rt-hero-actions`, children: [(0, y.jsxs)(`button`, { type: `button`, onClick: () => e?.(`profile`), className: `rt-btn rt-btn-primary`, children: [`Build My Resume`, (0, y.jsx)(`span`, { className: `rt-btn-icon rt-btn-arrow`, "aria-hidden": `true`, dangerouslySetInnerHTML: { __html: r } })] }), (0, y.jsxs)(`button`, { type: `button`, onClick: o, className: `rt-btn rt-btn-soft`, children: [(0, y.jsx)(`span`, { className: `rt-btn-icon`, "aria-hidden": `true`, dangerouslySetInnerHTML: { __html: i } }), `How It Works`] })] })] }), (0, y.jsx)(`div`, { className: `rt-hero-art`, "aria-hidden": `true`, dangerouslySetInnerHTML: { __html: a } })] }), (0, y.jsx)(`section`, { className: `rt-features`, "aria-label": `Highlights`, children: n.map(e => (0, y.jsxs)(`div`, { className: `rt-feature`, children: [(0, y.jsx)(`span`, { className: `rt-feature-icon`, "aria-hidden": `true`, dangerouslySetInnerHTML: { __html: e.icon } }), (0, y.jsx)(`span`, { className: `rt-feature-label`, children: e.label })] }, e.label)) }), (0, y.jsxs)(`section`, { id: `rt-how`, className: `rt-steps`, "aria-labelledby": `rt-how-title`, children: [(0, y.jsx)(`h2`, { id: `rt-how-title`, className: `rt-steps-title`, children: `How It Works` }), (0, y.jsx)(`ol`, { className: `rt-steps-row`, children: x.map(e => (0, y.jsxs)(`li`, { className: `rt-step`, title: e.desc, children: [(0, y.jsx)(`span`, { className: `rt-step-num`, children: e.num }), (0, y.jsx)(`span`, { className: `rt-step-title`, children: e.title })] }, e.num)) })] }), (0, y.jsxs)(`section`, { className: `rt-proof`, "aria-labelledby": `rt-proof-title`, children: [(0, y.jsxs)(`div`, { className: `rt-proof-head`, children: [(0, y.jsx)(`p`, { className: `rt-eyebrow`, children: `Feedback` }), (0, y.jsxs)(`h2`, { id: `rt-proof-title`, className: `rt-proof-title`, children: [`What job seekers `, (0, y.jsx)(`span`, { className: `rt-accent`, children: `say` })] }), (0, y.jsx)(`p`, { className: `rt-proof-sub`, children: `One profile, a sharper resume for every role. Here is what that looks like in practice.` })] }), (0, y.jsx)(`ul`, { className: `rt-stats`, "aria-label": `At a glance`, children: RTstats.map(e => (0, y.jsxs)(`li`, { className: `rt-stat`, children: [(0, y.jsx)(`span`, { className: `rt-stat-value`, children: e.value }), (0, y.jsx)(`span`, { className: `rt-stat-label`, children: e.label })] }, e.label)) }), (0, y.jsx)(`div`, { className: `rt-quotes`, children: RTquotes.map(e => (0, y.jsxs)(`figure`, { className: `rt-quote`, children: [e.sample && (0, y.jsx)(`span`, { className: `rt-quote-tag`, title: `Example testimonial, replace with real feedback`, children: `HOT` }), (0, y.jsx)(`span`, { className: `rt-quote-mark`, "aria-hidden": `true`, dangerouslySetInnerHTML: { __html: RTmark } }), (0, y.jsx)(`span`, { className: `rt-stars`, role: `img`, "aria-label": `${e.stars} out of 5 stars`, dangerouslySetInnerHTML: { __html: RTstar.repeat(e.stars) } }), (0, y.jsx)(`blockquote`, { className: `rt-quote-text`, children: (0, y.jsx)(`p`, { children: e.quote }) }), (0, y.jsxs)(`figcaption`, { className: `rt-quote-who`, children: [(0, y.jsx)(`span`, { className: `rt-quote-avatar`, "aria-hidden": `true`, children: e.name.split(` `).map(e => e[0]).join(``) }), (0, y.jsxs)(`span`, { children: [(0, y.jsx)(`span`, { className: `rt-quote-name`, children: e.name }), (0, y.jsx)(`span`, { className: `rt-quote-role`, children: e.role })] })] })] }, e.name)) })] })] }) } var RTstar = "<svg viewBox=\"0 0 24 24\" fill=\"currentColor\"><path d=\"M12 2.5l2.9 6.1 6.6.8-4.9 4.6 1.3 6.6L12 17.3l-5.9 3.3 1.3-6.6L2.5 9.4l6.6-.8z\"/></svg>", RTmark = "<svg viewBox=\"0 0 32 32\" fill=\"currentColor\"><path d=\"M6 26v-8.4C6 11.1 9.4 7 14.2 5.5l1.1 2.6C12.4 9.4 11 11.5 10.8 14H14v12zm12 0v-8.4c0-6.5 3.4-10.6 8.2-12.1l1.1 2.6c-2.9 1.3-4.3 3.4-4.5 5.9H26v12z\"/></svg>", RTstats = [{ value: `100%`, label: `Free, every feature` }, { value: `3`, label: `Steps from posting to PDF` }, { value: `1-click`, label: `ATS-friendly PDF export` }, { value: `0`, label: `Subscriptions or paywalls` }], RTquotes = [{ sample: !0, stars: 5, name: `Priya N.`, role: `Data Analyst`, quote: `I was sending the same resume everywhere and hearing nothing back. Now I paste the posting, adjust a bullet or two, and the resume actually speaks to the job. Far less guesswork.` }, { sample: !0, stars: 5, name: `Marcus T.`, role: `Frontend Developer`, quote: `Honestly, the biggest win is not having eight versions of my resume in a Downloads folder. One profile, and I generate what I need when a role comes up.` }, { sample: !0, stars: 4, name: `Elena R.`, role: `Project Manager`, quote: `The PDF export is clean: a simple layout with nothing that trips up applicant tracking systems. I would love a couple more templates, but I no longer fight with margins.` }]; function w(e, t) { let [n, r] = (0, _.useState)(() => { try { let n = localStorage.getItem(e); return n ? JSON.parse(n) : t } catch { return t } }), i = (0, _.useRef)(!1); return (0, _.useEffect)(() => { if (i.current) { i.current = !1; return } if (e === `resume-tailor:profile` && n && typeof n == `object` && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(n.rtProfileId || ``)) { r(e => ({ ...e, rtProfileId: T() })); return } try { localStorage.setItem(e, JSON.stringify(n)) } catch { } try { e === `resume-tailor:profile` && (window.RTAccess && window.RTAccess.setProfile(n), window.RTEmit && window.RTEmit(`profile.updated`, { profile: n })) } catch { } }, [e, n]), [n, r, (0, _.useCallback)(() => { i.current = !0, r(t); try { localStorage.removeItem(e) } catch { } }, [e, t])] } function T() { return crypto.randomUUID() } var E = () => ({ id: T(), company: ``, jobTitle: ``, period: ``, location: ``, bulletPoints: `` }), D = () => ({ id: T(), institution: ``, degreeMajor: ``, period: `` }), O = () => ({ id: T(), institution: ``, certification: ``, date: `` }); function k(e) { return e.map(e => e.id ? e : { ...e, id: T() }) } var A = { fullName: ``, email: ``, phone: ``, location: ``, linkedIn: ``, gitHub: ``, website: ``, roleBasedJobTitle: !1, seniority: ``, jobTitle: ``, workExperiences: [E()], educations: [D()], certifications: [O()] }, j = `w-full px-3 py-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] text-[var(--text-h)] text-sm placeholder:text-[var(--text)] focus:outline-none focus:border-[var(--accent-border)] focus:ring-1 focus:ring-[var(--accent-border)] transition-colors`, M = `block text-xs font-medium text-[var(--text)] mb-1`; function N({ children: e, action: t }) { return (0, y.jsxs)(`div`, { className: `flex items-center justify-between border-b border-[var(--border)] pb-2 mb-4`, children: [(0, y.jsx)(`h2`, { className: `text-lg font-semibold text-[var(--text-h)]`, children: e }), t] }) } function P({ onClick: e }) { return (0, y.jsx)(`button`, { type: `button`, onClick: e, className: `absolute top-2 right-2 w-5 h-5 flex items-center justify-center text-red-500 hover:text-red-600 hover:opacity-90 transition-colors cursor-pointer p-0 border-0 bg-transparent text-sm leading-none`, title: `Remove`, children: `✕` }) } function F({ onClick: e, children: t }) { return (0, y.jsx)(`button`, { type: `button`, onClick: e, className: `px-3 py-1 rounded-[var(--radius)] border border-dashed border-[var(--accent-border)] text-[var(--accent)] text-xs font-medium hover:bg-[var(--accent-bg)] transition-colors cursor-pointer`, children: t }) } function I() { let [e, t] = w(`resume-tailor:profile`, A), n = (0, _.useRef)(!1); (0, _.useEffect)(() => { n.current || (n.current = !0, (e.workExperiences.some(e => !e.id) || e.educations.some(e => !e.id) || e.certifications.some(e => !e.id)) && t(e => ({ ...e, workExperiences: k(e.workExperiences), educations: k(e.educations), certifications: k(e.certifications) }))) }, [e, t]); let { fullName: r, email: i, phone: a, location: o, linkedIn: s, gitHub: c, website: l, roleBasedJobTitle: u, seniority: d, jobTitle: f, workExperiences: p, educations: m, certifications: h } = e, g = (e, n) => t(t => ({ ...t, [e]: n })); function v(e, t, n) { g(`workExperiences`, p.map((r, i) => i === e ? { ...r, [t]: n } : r)) } function b(e, t, n) { g(`educations`, m.map((r, i) => i === e ? { ...r, [t]: n } : r)) } function x(e, t, n) { g(`certifications`, h.map((r, i) => i === e ? { ...r, [t]: n } : r)) } return (0, y.jsxs)(`div`, { className: `px-8 py-8 space-y-8`, children: [(0, y.jsx)(`h1`, { className: `text-3xl font-extrabold text-[var(--text-h)] tracking-tight`, children: `Profile` }), (0, y.jsxs)(`div`, { className: `grid grid-cols-1 lg:grid-cols-[3fr_2fr] gap-8`, children: [(0, y.jsxs)(`section`, { className: `rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] p-6`, children: [(0, y.jsx)(N, { children: `Personal Information` }), (0, y.jsxs)(`div`, { className: `grid grid-cols-1 sm:grid-cols-2 gap-4`, children: [(0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Full Name` }), (0, y.jsx)(`input`, { type: `text`, className: j, style: RTnameBad(r) ? { borderColor: `#ef4444` } : void 0, placeholder: `John Doe`, value: r, onChange: e => g(`fullName`, e.target.value) }), RTnameBad(r) ? (0, y.jsx)(`p`, { className: `mt-1.5 text-[11px] text-red-500`, children: r && r.trim() ? `That does not look like a name. Use letters, spaces, and - ' . , only.` : `Required. The Preview tab stays locked until you enter your full name.` }) : null] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Email Address` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `john@example.com`, value: i, onChange: e => g(`email`, e.target.value) })] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Phone Number` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `+1 (555) 123-4567`, value: a, onChange: e => g(`phone`, e.target.value) })] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Location` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `New York, NY`, value: o, onChange: e => g(`location`, e.target.value) })] })] })] }), (0, y.jsxs)(`section`, { className: `rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] p-6`, children: [(0, y.jsx)(N, { children: `Online Presence` }), (0, y.jsxs)(`div`, { className: `grid grid-cols-1 gap-4`, children: [(0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `LinkedIn` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `linkedin.com/in/johndoe`, value: s, onChange: e => g(`linkedIn`, e.target.value) })] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `GitHub` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `github.com/johndoe`, value: c, onChange: e => g(`gitHub`, e.target.value) })] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Website` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `johndoe.dev`, value: l, onChange: e => g(`website`, e.target.value) })] })] })] })] }), (0, y.jsxs)(`section`, { className: `rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] p-6`, children: [(0, y.jsx)(N, { action: (0, y.jsxs)(`div`, { className: `flex items-center gap-3`, children: [(0, y.jsxs)(`label`, { className: `inline-flex items-center gap-1.5 cursor-pointer select-none`, children: [(0, y.jsx)(`span`, { className: `text-xs text-[var(--text)]`, children: `Role-based` }), (0, y.jsx)(`button`, { type: `button`, role: `switch`, "aria-checked": !!u, "aria-label": `Role-based job titles`, title: u ? `On: you enter the job titles` : `Off: the AI writes job titles from your seniority level`, onClick: () => g(`roleBasedJobTitle`, !u), className: `relative w-9 h-5 rounded-full transition-colors cursor-pointer shrink-0`, style: { backgroundColor: u ? `var(--accent)` : `var(--border)` }, children: (0, y.jsx)(`div`, { className: `absolute top-0.5 w-4 h-4 rounded-full bg-white shadow-sm transition-all duration-150`, style: { left: u ? 18 : 2 } }) })] }), (0, y.jsx)(F, { onClick: () => g(`workExperiences`, [...p, E()]), children: `+ Add` })] }), children: `Work Experience` }), !u && (0, y.jsxs)(`div`, { className: `mb-4`, children: [(0, y.jsx)(`label`, { className: M, children: `Seniority Level` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `Senior level with over 11 years of experience`, value: d, onChange: e => g(`seniority`, e.target.value) })] }), u && (0, y.jsxs)(`div`, { className: `mb-4`, children: [(0, y.jsx)(`label`, { className: M, children: `Job Title` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `Senior Software Engineer`, value: f, onChange: e => g(`jobTitle`, e.target.value) })] }), (0, y.jsx)(`div`, { className: `space-y-4`, children: p.map((e, t) => (0, y.jsxs)(`div`, { className: `relative rounded-lg border border-[var(--border)] p-4`, children: [p.length > 1 && (0, y.jsx)(P, { onClick: () => g(`workExperiences`, p.filter((e, n) => n !== t)) }), (0, y.jsxs)(`div`, { className: `grid grid-cols-1 sm:grid-cols-2 gap-3 ${u ? `lg:grid-cols-[3fr_3fr_2fr_2fr_1fr]` : `lg:grid-cols-[3fr_2fr_2fr_1fr]`}`, children: [(0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Company Name` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `Acme Corp`, value: e.company, onChange: e => v(t, `company`, e.target.value) })] }), u && (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Job Title` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `Software Engineer`, value: e.jobTitle, onChange: e => v(t, `jobTitle`, e.target.value) })] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Period` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `Jan 2022 – Present`, value: e.period, onChange: e => v(t, `period`, e.target.value) })] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Location` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `San Francisco, CA`, value: e.location, onChange: e => v(t, `location`, e.target.value) })] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Bullet Points` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `3`, value: e.bulletPoints, onChange: e => v(t, `bulletPoints`, e.target.value) })] })] })] }, e.id)) })] }), (0, y.jsxs)(`section`, { className: `rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] p-6`, children: [(0, y.jsx)(N, { action: (0, y.jsx)(F, { onClick: () => g(`educations`, [...m, D()]), children: `+ Add` }), children: `Education` }), (0, y.jsx)(`div`, { className: `space-y-4`, children: m.map((e, t) => (0, y.jsxs)(`div`, { className: `relative rounded-lg border border-[var(--border)] p-4`, children: [m.length > 1 && (0, y.jsx)(P, { onClick: () => g(`educations`, m.filter((e, n) => n !== t)) }), (0, y.jsxs)(`div`, { className: `grid grid-cols-1 sm:grid-cols-[2fr_2fr_1fr] gap-3`, children: [(0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Institution` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `MIT`, value: e.institution, onChange: e => b(t, `institution`, e.target.value) })] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Degree and Major` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `B.S. Computer Science`, value: e.degreeMajor, onChange: e => b(t, `degreeMajor`, e.target.value) })] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Period` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `Sep 2018 – May 2022`, value: e.period, onChange: e => b(t, `period`, e.target.value) })] })] })] }, e.id)) })] }), (0, y.jsxs)(`section`, { className: `rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] p-6`, children: [(0, y.jsx)(N, { action: (0, y.jsx)(F, { onClick: () => g(`certifications`, [...h, O()]), children: `+ Add` }), children: `Certifications` }), (0, y.jsx)(`div`, { className: `space-y-4`, children: h.map((e, t) => (0, y.jsxs)(`div`, { className: `relative rounded-lg border border-[var(--border)] p-4`, children: [h.length > 1 && (0, y.jsx)(P, { onClick: () => g(`certifications`, h.filter((e, n) => n !== t)) }), (0, y.jsxs)(`div`, { className: `grid grid-cols-1 sm:grid-cols-[2fr_2fr_1fr] gap-3`, children: [(0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Institution` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `AWS`, value: e.institution, onChange: e => x(t, `institution`, e.target.value) })] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Certification` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `Solutions Architect`, value: e.certification, onChange: e => x(t, `certification`, e.target.value) })] }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`label`, { className: M, children: `Date` }), (0, y.jsx)(`input`, { type: `text`, className: j, placeholder: `Mar 2024`, value: e.date, onChange: e => x(t, `date`, e.target.value) })] })] })] }, e.id)) })] })] }) } function L(e) { "@babel/helpers - typeof"; return L = typeof Symbol == `function` && typeof Symbol.iterator == `symbol` ? function (e) { return typeof e } : function (e) { return e && typeof Symbol == `function` && e.constructor === Symbol && e !== Symbol.prototype ? `symbol` : typeof e }, L(e) } var R = Uint8Array, z = Uint16Array, B = Int32Array, V = new R([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0, 0, 0, 0]), ee = new R([0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 0, 0]), H = new R([16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]), U = function (e, t) { for (var n = new z(31), r = 0; r < 31; ++r)n[r] = t += 1 << e[r - 1]; for (var i = new B(n[30]), r = 1; r < 30; ++r)for (var a = n[r]; a < n[r + 1]; ++a)i[a] = a - n[r] << 5 | r; return { b: n, r: i } }, W = U(V, 2), G = W.b, te = W.r; G[28] = 258, te[258] = 28; var ne = U(ee, 0); ne.b; for (var re = ne.r, ie = new z(32768), ae = 0; ae < 32768; ++ae) { var K = (ae & 43690) >> 1 | (ae & 21845) << 1; K = (K & 52428) >> 2 | (K & 13107) << 2, K = (K & 61680) >> 4 | (K & 3855) << 4, ie[ae] = ((K & 65280) >> 8 | (K & 255) << 8) >> 1 } for (var oe = (function (e, t, n) { for (var r = e.length, i = 0, a = new z(t); i < r; ++i)e[i] && ++a[e[i] - 1]; var o = new z(t); for (i = 1; i < t; ++i)o[i] = o[i - 1] + a[i - 1] << 1; var s; if (n) { s = new z(1 << t); var c = 15 - t; for (i = 0; i < r; ++i)if (e[i]) for (var l = i << 4 | e[i], u = t - e[i], d = o[e[i] - 1]++ << u, f = d | (1 << u) - 1; d <= f; ++d)s[ie[d] >> c] = l } else for (s = new z(r), i = 0; i < r; ++i)e[i] && (s[i] = ie[o[e[i] - 1]++] >> 15 - e[i]); return s }), se = new R(288), ae = 0; ae < 144; ++ae)se[ae] = 8; for (var ae = 144; ae < 256; ++ae)se[ae] = 9; for (var ae = 256; ae < 280; ++ae)se[ae] = 7; for (var ae = 280; ae < 288; ++ae)se[ae] = 8; for (var ce = new R(32), ae = 0; ae < 32; ++ae)ce[ae] = 5; var le = oe(se, 9, 0); oe(se, 9, 1); var ue = oe(ce, 5, 0); oe(ce, 5, 1); var de = function (e) { return (e + 7) / 8 | 0 }, fe = function (e, t, n) { return (t == null || t < 0) && (t = 0), (n == null || n > e.length) && (n = e.length), new R(e.subarray(t, n)) }, pe = function (e, t, n) { n <<= t & 7; var r = t / 8 | 0; e[r] |= n, e[r + 1] |= n >> 8 }, me = function (e, t, n) { n <<= t & 7; var r = t / 8 | 0; e[r] |= n, e[r + 1] |= n >> 8, e[r + 2] |= n >> 16 }, he = function (e, t) { for (var n = [], r = 0; r < e.length; ++r)e[r] && n.push({ s: r, f: e[r] }); var i = n.length, a = n.slice(); if (!i) return { t: Se, l: 0 }; if (i == 1) { var o = new R(n[0].s + 1); return o[n[0].s] = 1, { t: o, l: 1 } } n.sort(function (e, t) { return e.f - t.f }), n.push({ s: -1, f: 25001 }); var s = n[0], c = n[1], l = 0, u = 1, d = 2; for (n[0] = { s: -1, f: s.f + c.f, l: s, r: c }; u != i - 1;)s = n[n[l].f < n[d].f ? l++ : d++], c = n[l != u && n[l].f < n[d].f ? l++ : d++], n[u++] = { s: -1, f: s.f + c.f, l: s, r: c }; for (var f = a[0].s, r = 1; r < i; ++r)a[r].s > f && (f = a[r].s); var p = new z(f + 1), m = ge(n[u - 1], p, 0); if (m > t) { var r = 0, h = 0, g = m - t, _ = 1 << g; for (a.sort(function (e, t) { return p[t.s] - p[e.s] || e.f - t.f }); r < i; ++r) { var v = a[r].s; if (p[v] > t) h += _ - (1 << m - p[v]), p[v] = t; else break } for (h >>= g; h > 0;) { var y = a[r].s; p[y] < t ? h -= 1 << t - p[y]++ - 1 : ++r } for (; r >= 0 && h; --r) { var b = a[r].s; p[b] == t && (--p[b], ++h) } m = t } return { t: new R(p), l: m } }, ge = function (e, t, n) { return e.s == -1 ? Math.max(ge(e.l, t, n + 1), ge(e.r, t, n + 1)) : t[e.s] = n }, _e = function (e) { for (var t = e.length; t && !e[--t];); for (var n = new z(++t), r = 0, i = e[0], a = 1, o = function (e) { n[r++] = e }, s = 1; s <= t; ++s)if (e[s] == i && s != t) ++a; else { if (!i && a > 2) { for (; a > 138; a -= 138)o(32754); a > 2 && (o(a > 10 ? a - 11 << 5 | 28690 : a - 3 << 5 | 12305), a = 0) } else if (a > 3) { for (o(i), --a; a > 6; a -= 6)o(8304); a > 2 && (o(a - 3 << 5 | 8208), a = 0) } for (; a--;)o(i); a = 1, i = e[s] } return { c: n.subarray(0, r), n: t } }, ve = function (e, t) { for (var n = 0, r = 0; r < t.length; ++r)n += e[r] * t[r]; return n }, ye = function (e, t, n) { var r = n.length, i = de(t + 2); e[i] = r & 255, e[i + 1] = r >> 8, e[i + 2] = e[i] ^ 255, e[i + 3] = e[i + 1] ^ 255; for (var a = 0; a < r; ++a)e[i + a + 4] = n[a]; return (i + 4 + r) * 8 }, be = function (e, t, n, r, i, a, o, s, c, l, u) { pe(t, u++, n), ++i[256]; for (var d = he(i, 15), f = d.t, p = d.l, m = he(a, 15), h = m.t, g = m.l, _ = _e(f), v = _.c, y = _.n, b = _e(h), x = b.c, S = b.n, C = new z(19), w = 0; w < v.length; ++w)++C[v[w] & 31]; for (var w = 0; w < x.length; ++w)++C[x[w] & 31]; for (var T = he(C, 7), E = T.t, D = T.l, O = 19; O > 4 && !E[H[O - 1]]; --O); var k = l + 5 << 3, A = ve(i, se) + ve(a, ce) + o, j = ve(i, f) + ve(a, h) + o + 14 + 3 * O + ve(C, E) + 2 * C[16] + 3 * C[17] + 7 * C[18]; if (c >= 0 && k <= A && k <= j) return ye(t, u, e.subarray(c, c + l)); var M, N, P, F; if (pe(t, u, 1 + (j < A)), u += 2, j < A) { M = oe(f, p, 0), N = f, P = oe(h, g, 0), F = h; var I = oe(E, D, 0); pe(t, u, y - 257), pe(t, u + 5, S - 1), pe(t, u + 10, O - 4), u += 14; for (var w = 0; w < O; ++w)pe(t, u + 3 * w, E[H[w]]); u += 3 * O; for (var L = [v, x], R = 0; R < 2; ++R)for (var B = L[R], w = 0; w < B.length; ++w) { var U = B[w] & 31; pe(t, u, I[U]), u += E[U], U > 15 && (pe(t, u, B[w] >> 5 & 127), u += B[w] >> 12) } } else M = le, N = se, P = ue, F = ce; for (var w = 0; w < s; ++w) { var W = r[w]; if (W > 255) { var U = W >> 18 & 31; me(t, u, M[U + 257]), u += N[U + 257], U > 7 && (pe(t, u, W >> 23 & 31), u += V[U]); var G = W & 31; me(t, u, P[G]), u += F[G], G > 3 && (me(t, u, W >> 5 & 8191), u += ee[G]) } else me(t, u, M[W]), u += N[W] } return me(t, u, M[256]), u + N[256] }, xe = new B([65540, 131080, 131088, 131104, 262176, 1048704, 1048832, 2114560, 2117632]), Se = new R(0), Ce = function (e, t, n, r, i, a) { var o = a.z || e.length, s = new R(r + o + 5 * (1 + Math.ceil(o / 7e3)) + i), c = s.subarray(r, s.length - i), l = a.l, u = (a.r || 0) & 7; if (t) { u && (c[0] = a.r >> 3); for (var d = xe[t - 1], f = d >> 13, p = d & 8191, m = (1 << n) - 1, h = a.p || new z(32768), g = a.h || new z(m + 1), _ = Math.ceil(n / 3), v = 2 * _, y = function (t) { return (e[t] ^ e[t + 1] << _ ^ e[t + 2] << v) & m }, b = new B(25e3), x = new z(288), S = new z(32), C = 0, w = 0, T = a.i || 0, E = 0, D = a.w || 0, O = 0; T + 2 < o; ++T) { var k = y(T), A = T & 32767, j = g[k]; if (h[A] = j, g[k] = A, D <= T) { var M = o - T; if ((C > 7e3 || E > 24576) && (M > 423 || !l)) { u = be(e, c, 0, b, x, S, w, E, O, T - O, u), E = C = w = 0, O = T; for (var N = 0; N < 286; ++N)x[N] = 0; for (var N = 0; N < 30; ++N)S[N] = 0 } var P = 2, F = 0, I = p, L = A - j & 32767; if (M > 2 && k == y(T - L)) for (var H = Math.min(f, M) - 1, U = Math.min(32767, T), W = Math.min(258, M); L <= U && --I && A != j;) { if (e[T + P] == e[T + P - L]) { for (var G = 0; G < W && e[T + G] == e[T + G - L]; ++G); if (G > P) { if (P = G, F = L, G > H) break; for (var ne = Math.min(L, G - 2), ie = 0, N = 0; N < ne; ++N) { var ae = T - L + N & 32767, K = ae - h[ae] & 32767; K > ie && (ie = K, j = ae) } } } A = j, j = h[A], L += A - j & 32767 } if (F) { b[E++] = 268435456 | te[P] << 18 | re[F]; var oe = te[P] & 31, se = re[F] & 31; w += V[oe] + ee[se], ++x[257 + oe], ++S[se], D = T + P, ++C } else b[E++] = e[T], ++x[e[T]] } } for (T = Math.max(T, D); T < o; ++T)b[E++] = e[T], ++x[e[T]]; u = be(e, c, l, b, x, S, w, E, O, T - O, u), l || (a.r = u & 7 | c[u / 8 | 0] << 3, u -= 7, a.h = g, a.p = h, a.i = T, a.w = D) } else { for (var T = a.w || 0; T < o + l; T += 65535) { var ce = T + 65535; ce >= o && (c[u / 8 | 0] = l, ce = o), u = ye(c, u + 1, e.subarray(T, ce)) } a.i = o } return fe(s, 0, r + de(u) + i) }, we = function () { var e = 1, t = 0; return { p: function (n) { for (var r = e, i = t, a = n.length | 0, o = 0; o != a;) { for (var s = Math.min(o + 2655, a); o < s; ++o)i += r += n[o]; r = (r & 65535) + 15 * (r >> 16), i = (i & 65535) + 15 * (i >> 16) } e = r, t = i }, d: function () { return e %= 65521, t %= 65521, (e & 255) << 24 | (e & 65280) << 8 | (t & 255) << 8 | t >> 8 } } }, Te = function (e, t, n, r, i) { if (!i && (i = { l: 1 }, t.dictionary)) { var a = t.dictionary.subarray(-32768), o = new R(a.length + e.length); o.set(a), o.set(e, a.length), e = o, i.w = a.length } return Ce(e, t.level == null ? 6 : t.level, t.mem == null ? i.l ? Math.ceil(Math.max(8, Math.min(13, Math.log(e.length))) * 1.5) : 20 : 12 + t.mem, n, r, i) }, Ee = function (e, t, n) { for (; n; ++t)e[t] = n, n >>>= 8 }, De = function (e, t) { var n = t.level, r = n == 0 ? 0 : n < 6 ? 1 : n == 9 ? 3 : 2; if (e[0] = 120, e[1] = r << 6 | (t.dictionary && 32), e[1] |= 31 - (e[0] << 8 | e[1]) % 31, t.dictionary) { var i = we(); i.p(t.dictionary), Ee(e, 2, i.d()) } }; function Oe(e, t) { t ||= {}; var n = we(); n.p(e); var r = Te(e, t, t.dictionary ? 6 : 2, 4); return De(r, t), Ee(r, r.length - 4, n.d()), r } var ke = typeof TextDecoder < `u` && new TextDecoder; try { ke.decode(Se, { stream: !0 }) } catch { } function Ae(e) { if (Array.isArray(e)) return e } function je(e, t) { var n = e == null ? null : typeof Symbol < `u` && e[Symbol.iterator] || e[`@@iterator`]; if (n != null) { var r, i, a, o, s = [], c = !0, l = !1; try { if (a = (n = n.call(e)).next, t === 0) { if (Object(n) !== n) return; c = !1 } else for (; !(c = (r = a.call(n)).done) && (s.push(r.value), s.length !== t); c = !0); } catch (e) { l = !0, i = e } finally { try { if (!c && n.return != null && (o = n.return(), Object(o) !== o)) return } finally { if (l) throw i } } return s } } function Me(e, t) { (t == null || t > e.length) && (t = e.length); for (var n = 0, r = Array(t); n < t; n++)r[n] = e[n]; return r } function q(e, t) { if (e) { if (typeof e == `string`) return Me(e, t); var n = {}.toString.call(e).slice(8, -1); return n === `Object` && e.constructor && (n = e.constructor.name), n === `Map` || n === `Set` ? Array.from(e) : n === `Arguments` || /^(?:Ui|I)nt(?:8|16|32)(?:Clamped)?Array$/.test(n) ? Me(e, t) : void 0 } } function Ne() {
   throw TypeError(`Invalid attempt to destructure non-iterable instance.
 In order to be iterable, non-array objects must have a [Symbol.iterator]() method.`)
 } function Pe(e, t) { return Ae(e) || je(e, t) || q(e, t) || Ne() } function Fe(e, t = `utf8`) { return new TextDecoder(t).decode(e) } var Ie = new TextEncoder; function Le(e) { return Ie.encode(e) } var J = 1024 * 8, Re = (() => { let e = new Uint8Array(4), t = new Uint32Array(e.buffer); return !((t[0] = 1) & e[0]) })(), ze = { int8: globalThis.Int8Array, uint8: globalThis.Uint8Array, int16: globalThis.Int16Array, uint16: globalThis.Uint16Array, int32: globalThis.Int32Array, uint32: globalThis.Uint32Array, uint64: globalThis.BigUint64Array, int64: globalThis.BigInt64Array, float32: globalThis.Float32Array, float64: globalThis.Float64Array }, Be = class e { buffer; byteLength; byteOffset; length; offset; lastWrittenByte; littleEndian; _data; _mark; _marks; constructor(t = J, n = {}) { let r = !1; typeof t == `number` ? t = new ArrayBuffer(t) : (r = !0, this.lastWrittenByte = t.byteLength); let i = n.offset ? n.offset >>> 0 : 0, a = t.byteLength - i, o = i; (ArrayBuffer.isView(t) || t instanceof e) && (t.byteLength !== t.buffer.byteLength && (o = t.byteOffset + i), t = t.buffer), r ? this.lastWrittenByte = a : this.lastWrittenByte = 0, this.buffer = t, this.length = a, this.byteLength = a, this.byteOffset = o, this.offset = 0, this.littleEndian = !0, this._data = new DataView(this.buffer, o, a), this._mark = 0, this._marks = [] } available(e = 1) { return this.offset + e <= this.length } isLittleEndian() { return this.littleEndian } setLittleEndian() { return this.littleEndian = !0, this } isBigEndian() { return !this.littleEndian } setBigEndian() { return this.littleEndian = !1, this } skip(e = 1) { return this.offset += e, this } back(e = 1) { return this.offset -= e, this } seek(e) { return this.offset = e, this } mark() { return this._mark = this.offset, this } reset() { return this.offset = this._mark, this } pushMark() { return this._marks.push(this.offset), this } popMark() { let e = this._marks.pop(); if (e === void 0) throw Error(`Mark stack empty`); return this.seek(e), this } rewind() { return this.offset = 0, this } ensureAvailable(e = 1) { if (!this.available(e)) { let t = (this.offset + e) * 2, n = new Uint8Array(t); n.set(new Uint8Array(this.buffer)), this.buffer = n.buffer, this.length = t, this.byteLength = t, this._data = new DataView(this.buffer) } return this } readBoolean() { return this.readUint8() !== 0 } readInt8() { return this._data.getInt8(this.offset++) } readUint8() { return this._data.getUint8(this.offset++) } readByte() { return this.readUint8() } readBytes(e = 1) { return this.readArray(e, `uint8`) } readArray(e, t) { let n = ze[t].BYTES_PER_ELEMENT * e, r = this.byteOffset + this.offset, i = this.buffer.slice(r, r + n); if (this.littleEndian === Re && t !== `uint8` && t !== `int8`) { let e = new Uint8Array(this.buffer.slice(r, r + n)); e.reverse(); let i = new ze[t](e.buffer); return this.offset += n, i.reverse(), i } let a = new ze[t](i); return this.offset += n, a } readInt16() { let e = this._data.getInt16(this.offset, this.littleEndian); return this.offset += 2, e } readUint16() { let e = this._data.getUint16(this.offset, this.littleEndian); return this.offset += 2, e } readInt32() { let e = this._data.getInt32(this.offset, this.littleEndian); return this.offset += 4, e } readUint32() { let e = this._data.getUint32(this.offset, this.littleEndian); return this.offset += 4, e } readFloat32() { let e = this._data.getFloat32(this.offset, this.littleEndian); return this.offset += 4, e } readFloat64() { let e = this._data.getFloat64(this.offset, this.littleEndian); return this.offset += 8, e } readBigInt64() { let e = this._data.getBigInt64(this.offset, this.littleEndian); return this.offset += 8, e } readBigUint64() { let e = this._data.getBigUint64(this.offset, this.littleEndian); return this.offset += 8, e } readChar() { return String.fromCharCode(this.readInt8()) } readChars(e = 1) { let t = ``; for (let n = 0; n < e; n++)t += this.readChar(); return t } readUtf8(e = 1) { return Fe(this.readBytes(e)) } decodeText(e = 1, t = `utf8`) { return Fe(this.readBytes(e), t) } writeBoolean(e) { return this.writeUint8(e ? 255 : 0), this } writeInt8(e) { return this.ensureAvailable(1), this._data.setInt8(this.offset++, e), this._updateLastWrittenByte(), this } writeUint8(e) { return this.ensureAvailable(1), this._data.setUint8(this.offset++, e), this._updateLastWrittenByte(), this } writeByte(e) { return this.writeUint8(e) } writeBytes(e) { this.ensureAvailable(e.length); for (let t = 0; t < e.length; t++)this._data.setUint8(this.offset++, e[t]); return this._updateLastWrittenByte(), this } writeInt16(e) { return this.ensureAvailable(2), this._data.setInt16(this.offset, e, this.littleEndian), this.offset += 2, this._updateLastWrittenByte(), this } writeUint16(e) { return this.ensureAvailable(2), this._data.setUint16(this.offset, e, this.littleEndian), this.offset += 2, this._updateLastWrittenByte(), this } writeInt32(e) { return this.ensureAvailable(4), this._data.setInt32(this.offset, e, this.littleEndian), this.offset += 4, this._updateLastWrittenByte(), this } writeUint32(e) { return this.ensureAvailable(4), this._data.setUint32(this.offset, e, this.littleEndian), this.offset += 4, this._updateLastWrittenByte(), this } writeFloat32(e) { return this.ensureAvailable(4), this._data.setFloat32(this.offset, e, this.littleEndian), this.offset += 4, this._updateLastWrittenByte(), this } writeFloat64(e) { return this.ensureAvailable(8), this._data.setFloat64(this.offset, e, this.littleEndian), this.offset += 8, this._updateLastWrittenByte(), this } writeBigInt64(e) { return this.ensureAvailable(8), this._data.setBigInt64(this.offset, e, this.littleEndian), this.offset += 8, this._updateLastWrittenByte(), this } writeBigUint64(e) { return this.ensureAvailable(8), this._data.setBigUint64(this.offset, e, this.littleEndian), this.offset += 8, this._updateLastWrittenByte(), this } writeChar(e) { return this.writeUint8(e.charCodeAt(0)) } writeChars(e) { for (let t = 0; t < e.length; t++)this.writeUint8(e.charCodeAt(t)); return this } writeUtf8(e) { return this.writeBytes(Le(e)) } toArray() { return new Uint8Array(this.buffer, this.byteOffset, this.lastWrittenByte) } getWrittenByteLength() { return this.lastWrittenByte - this.byteOffset } _updateLastWrittenByte() { this.offset > this.lastWrittenByte && (this.lastWrittenByte = this.offset) } }, Ve = 4, He = 0, Ue = 1, We = 2; function Ge(e) { let t = e.length; for (; --t >= 0;)e[t] = 0 } var Ke = 0, qe = 1, Je = 2, Ye = 3, Xe = 258, Ze = 29, Qe = 256, $e = Qe + 1 + Ze, et = 30, tt = 19, nt = 2 * $e + 1, rt = 15, it = 16, at = 7, ot = 256, st = 16, ct = 17, lt = 18, ut = new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]), dt = new Uint8Array([0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]), ft = new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 7]), pt = new Uint8Array([16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]), mt = 512, ht = Array(($e + 2) * 2); Ge(ht); var gt = Array(et * 2); Ge(gt); var _t = Array(mt); Ge(_t); var vt = Array(Xe - Ye + 1); Ge(vt); var yt = Array(Ze); Ge(yt); var bt = Array(et); Ge(bt); function xt(e, t, n, r, i) { this.static_tree = e, this.extra_bits = t, this.extra_base = n, this.elems = r, this.max_length = i, this.has_stree = e && e.length } var St, Ct, wt; function Y(e, t) { this.dyn_tree = e, this.max_code = 0, this.stat_desc = t } var Tt = e => e < 256 ? _t[e] : _t[256 + (e >>> 7)], Et = (e, t) => { e.pending_buf[e.pending++] = t & 255, e.pending_buf[e.pending++] = t >>> 8 & 255 }, Dt = (e, t, n) => { e.bi_valid > it - n ? (e.bi_buf |= t << e.bi_valid & 65535, Et(e, e.bi_buf), e.bi_buf = t >> it - e.bi_valid, e.bi_valid += n - it) : (e.bi_buf |= t << e.bi_valid & 65535, e.bi_valid += n) }, Ot = (e, t, n) => { Dt(e, n[t * 2], n[t * 2 + 1]) }, kt = (e, t) => { let n = 0; do n |= e & 1, e >>>= 1, n <<= 1; while (--t > 0); return n >>> 1 }, At = e => { e.bi_valid === 16 ? (Et(e, e.bi_buf), e.bi_buf = 0, e.bi_valid = 0) : e.bi_valid >= 8 && (e.pending_buf[e.pending++] = e.bi_buf & 255, e.bi_buf >>= 8, e.bi_valid -= 8) }, jt = (e, t) => { let n = t.dyn_tree, r = t.max_code, i = t.stat_desc.static_tree, a = t.stat_desc.has_stree, o = t.stat_desc.extra_bits, s = t.stat_desc.extra_base, c = t.stat_desc.max_length, l, u, d, f, p, m, h = 0; for (f = 0; f <= rt; f++)e.bl_count[f] = 0; for (n[e.heap[e.heap_max] * 2 + 1] = 0, l = e.heap_max + 1; l < nt; l++)u = e.heap[l], f = n[n[u * 2 + 1] * 2 + 1] + 1, f > c && (f = c, h++), n[u * 2 + 1] = f, !(u > r) && (e.bl_count[f]++, p = 0, u >= s && (p = o[u - s]), m = n[u * 2], e.opt_len += m * (f + p), a && (e.static_len += m * (i[u * 2 + 1] + p))); if (h !== 0) { do { for (f = c - 1; e.bl_count[f] === 0;)f--; e.bl_count[f]--, e.bl_count[f + 1] += 2, e.bl_count[c]--, h -= 2 } while (h > 0); for (f = c; f !== 0; f--)for (u = e.bl_count[f]; u !== 0;)d = e.heap[--l], !(d > r) && (n[d * 2 + 1] !== f && (e.opt_len += (f - n[d * 2 + 1]) * n[d * 2], n[d * 2 + 1] = f), u--) } }, Mt = (e, t, n) => { let r = Array(rt + 1), i = 0, a, o; for (a = 1; a <= rt; a++)i = i + n[a - 1] << 1, r[a] = i; for (o = 0; o <= t; o++) { let t = e[o * 2 + 1]; t !== 0 && (e[o * 2] = kt(r[t]++, t)) } }, Nt = () => { let e, t, n, r, i, a = Array(rt + 1); for (n = 0, r = 0; r < Ze - 1; r++)for (yt[r] = n, e = 0; e < 1 << ut[r]; e++)vt[n++] = r; for (vt[n - 1] = r, i = 0, r = 0; r < 16; r++)for (bt[r] = i, e = 0; e < 1 << dt[r]; e++)_t[i++] = r; for (i >>= 7; r < et; r++)for (bt[r] = i << 7, e = 0; e < 1 << dt[r] - 7; e++)_t[256 + i++] = r; for (t = 0; t <= rt; t++)a[t] = 0; for (e = 0; e <= 143;)ht[e * 2 + 1] = 8, e++, a[8]++; for (; e <= 255;)ht[e * 2 + 1] = 9, e++, a[9]++; for (; e <= 279;)ht[e * 2 + 1] = 7, e++, a[7]++; for (; e <= 287;)ht[e * 2 + 1] = 8, e++, a[8]++; for (Mt(ht, $e + 1, a), e = 0; e < et; e++)gt[e * 2 + 1] = 5, gt[e * 2] = kt(e, 5); St = new xt(ht, ut, Qe + 1, $e, rt), Ct = new xt(gt, dt, 0, et, rt), wt = new xt([], ft, 0, tt, at) }, Pt = e => { let t; for (t = 0; t < $e; t++)e.dyn_ltree[t * 2] = 0; for (t = 0; t < et; t++)e.dyn_dtree[t * 2] = 0; for (t = 0; t < tt; t++)e.bl_tree[t * 2] = 0; e.dyn_ltree[ot * 2] = 1, e.opt_len = e.static_len = 0, e.sym_next = e.matches = 0 }, Ft = e => { e.bi_valid > 8 ? Et(e, e.bi_buf) : e.bi_valid > 0 && (e.pending_buf[e.pending++] = e.bi_buf), e.bi_buf = 0, e.bi_valid = 0 }, It = (e, t, n, r) => { let i = t * 2, a = n * 2; return e[i] < e[a] || e[i] === e[a] && r[t] <= r[n] }, Lt = (e, t, n) => { let r = e.heap[n], i = n << 1; for (; i <= e.heap_len && (i < e.heap_len && It(t, e.heap[i + 1], e.heap[i], e.depth) && i++, !It(t, r, e.heap[i], e.depth));)e.heap[n] = e.heap[i], n = i, i <<= 1; e.heap[n] = r }, Rt = (e, t, n) => { let r, i, a = 0, o, s; if (e.sym_next !== 0) do r = e.pending_buf[e.sym_buf + a++] & 255, r += (e.pending_buf[e.sym_buf + a++] & 255) << 8, i = e.pending_buf[e.sym_buf + a++], r === 0 ? Ot(e, i, t) : (o = vt[i], Ot(e, o + Qe + 1, t), s = ut[o], s !== 0 && (i -= yt[o], Dt(e, i, s)), r--, o = Tt(r), Ot(e, o, n), s = dt[o], s !== 0 && (r -= bt[o], Dt(e, r, s))); while (a < e.sym_next); Ot(e, ot, t) }, zt = (e, t) => { let n = t.dyn_tree, r = t.stat_desc.static_tree, i = t.stat_desc.has_stree, a = t.stat_desc.elems, o, s, c = -1, l; for (e.heap_len = 0, e.heap_max = nt, o = 0; o < a; o++)n[o * 2] === 0 ? n[o * 2 + 1] = 0 : (e.heap[++e.heap_len] = c = o, e.depth[o] = 0); for (; e.heap_len < 2;)l = e.heap[++e.heap_len] = c < 2 ? ++c : 0, n[l * 2] = 1, e.depth[l] = 0, e.opt_len--, i && (e.static_len -= r[l * 2 + 1]); for (t.max_code = c, o = e.heap_len >> 1; o >= 1; o--)Lt(e, n, o); l = a; do o = e.heap[1], e.heap[1] = e.heap[e.heap_len--], Lt(e, n, 1), s = e.heap[1], e.heap[--e.heap_max] = o, e.heap[--e.heap_max] = s, n[l * 2] = n[o * 2] + n[s * 2], e.depth[l] = (e.depth[o] >= e.depth[s] ? e.depth[o] : e.depth[s]) + 1, n[o * 2 + 1] = n[s * 2 + 1] = l, e.heap[1] = l++, Lt(e, n, 1); while (e.heap_len >= 2); e.heap[--e.heap_max] = e.heap[1], jt(e, t), Mt(n, c, e.bl_count) }, Bt = (e, t, n) => { let r, i = -1, a, o = t[1], s = 0, c = 7, l = 4; for (o === 0 && (c = 138, l = 3), t[(n + 1) * 2 + 1] = 65535, r = 0; r <= n; r++)a = o, o = t[(r + 1) * 2 + 1], !(++s < c && a === o) && (s < l ? e.bl_tree[a * 2] += s : a === 0 ? s <= 10 ? e.bl_tree[ct * 2]++ : e.bl_tree[lt * 2]++ : (a !== i && e.bl_tree[a * 2]++, e.bl_tree[st * 2]++), s = 0, i = a, o === 0 ? (c = 138, l = 3) : a === o ? (c = 6, l = 3) : (c = 7, l = 4)) }, Vt = (e, t, n) => { let r, i = -1, a, o = t[1], s = 0, c = 7, l = 4; for (o === 0 && (c = 138, l = 3), r = 0; r <= n; r++)if (a = o, o = t[(r + 1) * 2 + 1], !(++s < c && a === o)) { if (s < l) do Ot(e, a, e.bl_tree); while (--s !== 0); else a === 0 ? s <= 10 ? (Ot(e, ct, e.bl_tree), Dt(e, s - 3, 3)) : (Ot(e, lt, e.bl_tree), Dt(e, s - 11, 7)) : (a !== i && (Ot(e, a, e.bl_tree), s--), Ot(e, st, e.bl_tree), Dt(e, s - 3, 2)); s = 0, i = a, o === 0 ? (c = 138, l = 3) : a === o ? (c = 6, l = 3) : (c = 7, l = 4) } }, Ht = e => { let t; for (Bt(e, e.dyn_ltree, e.l_desc.max_code), Bt(e, e.dyn_dtree, e.d_desc.max_code), zt(e, e.bl_desc), t = tt - 1; t >= 3 && e.bl_tree[pt[t] * 2 + 1] === 0; t--); return e.opt_len += 3 * (t + 1) + 5 + 5 + 4, t }, Ut = (e, t, n, r) => { let i; for (Dt(e, t - 257, 5), Dt(e, n - 1, 5), Dt(e, r - 4, 4), i = 0; i < r; i++)Dt(e, e.bl_tree[pt[i] * 2 + 1], 3); Vt(e, e.dyn_ltree, t - 1), Vt(e, e.dyn_dtree, n - 1) }, Wt = e => { let t = 4093624447, n; for (n = 0; n <= 31; n++, t >>>= 1)if (t & 1 && e.dyn_ltree[n * 2] !== 0) return He; if (e.dyn_ltree[18] !== 0 || e.dyn_ltree[20] !== 0 || e.dyn_ltree[26] !== 0) return Ue; for (n = 32; n < Qe; n++)if (e.dyn_ltree[n * 2] !== 0) return Ue; return He }, Gt = !1, Kt = e => { Gt ||= (Nt(), !0), e.l_desc = new Y(e.dyn_ltree, St), e.d_desc = new Y(e.dyn_dtree, Ct), e.bl_desc = new Y(e.bl_tree, wt), e.bi_buf = 0, e.bi_valid = 0, Pt(e) }, qt = (e, t, n, r) => { Dt(e, (Ke << 1) + (r ? 1 : 0), 3), Ft(e), Et(e, n), Et(e, ~n), n && e.pending_buf.set(e.window.subarray(t, t + n), e.pending), e.pending += n }, Jt = { _tr_init: Kt, _tr_stored_block: qt, _tr_flush_block: (e, t, n, r) => { let i, a, o = 0; e.level > 0 ? (e.strm.data_type === We && (e.strm.data_type = Wt(e)), zt(e, e.l_desc), zt(e, e.d_desc), o = Ht(e), i = e.opt_len + 3 + 7 >>> 3, a = e.static_len + 3 + 7 >>> 3, a <= i && (i = a)) : i = a = n + 5, n + 4 <= i && t !== -1 ? qt(e, t, n, r) : e.strategy === Ve || a === i ? (Dt(e, (qe << 1) + (r ? 1 : 0), 3), Rt(e, ht, gt)) : (Dt(e, (Je << 1) + (r ? 1 : 0), 3), Ut(e, e.l_desc.max_code + 1, e.d_desc.max_code + 1, o + 1), Rt(e, e.dyn_ltree, e.dyn_dtree)), Pt(e), r && Ft(e) }, _tr_tally: (e, t, n) => (e.pending_buf[e.sym_buf + e.sym_next++] = t, e.pending_buf[e.sym_buf + e.sym_next++] = t >> 8, e.pending_buf[e.sym_buf + e.sym_next++] = n, t === 0 ? e.dyn_ltree[n * 2]++ : (e.matches++, t--, e.dyn_ltree[(vt[n] + Qe + 1) * 2]++, e.dyn_dtree[Tt(t) * 2]++), e.sym_next === e.sym_end), _tr_align: e => { Dt(e, qe << 1, 3), Ot(e, ot, ht), At(e) } }, Yt = (e, t, n, r) => { let i = e & 65535 | 0, a = e >>> 16 & 65535 | 0, o = 0; for (; n !== 0;) { o = n > 2e3 ? 2e3 : n, n -= o; do i = i + t[r++] | 0, a = a + i | 0; while (--o); i %= 65521, a %= 65521 } return i | a << 16 | 0 }, Xt = new Uint32Array((() => { let e, t = []; for (var n = 0; n < 256; n++) { e = n; for (var r = 0; r < 8; r++)e = e & 1 ? 3988292384 ^ e >>> 1 : e >>> 1; t[n] = e } return t })()), Zt = (e, t, n, r) => { let i = Xt, a = r + n; e ^= -1; for (let n = r; n < a; n++)e = e >>> 8 ^ i[(e ^ t[n]) & 255]; return e ^ -1 }, Qt = { 2: `need dictionary`, 1: `stream end`, 0: ``, "-1": `file error`, "-2": `stream error`, "-3": `data error`, "-4": `insufficient memory`, "-5": `buffer error`, "-6": `incompatible version` }, $t = { Z_NO_FLUSH: 0, Z_PARTIAL_FLUSH: 1, Z_SYNC_FLUSH: 2, Z_FULL_FLUSH: 3, Z_FINISH: 4, Z_BLOCK: 5, Z_TREES: 6, Z_OK: 0, Z_STREAM_END: 1, Z_NEED_DICT: 2, Z_ERRNO: -1, Z_STREAM_ERROR: -2, Z_DATA_ERROR: -3, Z_MEM_ERROR: -4, Z_BUF_ERROR: -5, Z_NO_COMPRESSION: 0, Z_BEST_SPEED: 1, Z_BEST_COMPRESSION: 9, Z_DEFAULT_COMPRESSION: -1, Z_FILTERED: 1, Z_HUFFMAN_ONLY: 2, Z_RLE: 3, Z_FIXED: 4, Z_DEFAULT_STRATEGY: 0, Z_BINARY: 0, Z_TEXT: 1, Z_UNKNOWN: 2, Z_DEFLATED: 8 }, { _tr_init: en, _tr_stored_block: tn, _tr_flush_block: nn, _tr_tally: rn, _tr_align: an } = Jt, { Z_NO_FLUSH: on, Z_PARTIAL_FLUSH: sn, Z_FULL_FLUSH: cn, Z_FINISH: ln, Z_BLOCK: un, Z_OK: dn, Z_STREAM_END: fn, Z_STREAM_ERROR: pn, Z_DATA_ERROR: mn, Z_BUF_ERROR: hn, Z_DEFAULT_COMPRESSION: gn, Z_FILTERED: _n, Z_HUFFMAN_ONLY: vn, Z_RLE: yn, Z_FIXED: bn, Z_DEFAULT_STRATEGY: xn, Z_UNKNOWN: Sn, Z_DEFLATED: Cn } = $t, wn = 9, Tn = 15, En = 8, Dn = 286, On = 30, kn = 19, An = 2 * Dn + 1, jn = 15, Mn = 3, Nn = 258, Pn = Nn + Mn + 1, Fn = 32, In = 42, Ln = 57, Rn = 69, zn = 73, Bn = 91, Vn = 103, Hn = 113, Un = 666, Wn = 1, Gn = 2, Kn = 3, qn = 4, Jn = 3, Yn = (e, t) => (e.msg = Qt[t], t), Xn = e => e * 2 - (e > 4 ? 9 : 0), Zn = e => { let t = e.length; for (; --t >= 0;)e[t] = 0 }, Qn = e => { let t, n, r, i = e.w_size; t = e.hash_size, r = t; do n = e.head[--r], e.head[r] = n >= i ? n - i : 0; while (--t); t = i, r = t; do n = e.prev[--r], e.prev[r] = n >= i ? n - i : 0; while (--t) }, $n = (e, t, n) => (t << e.hash_shift ^ n) & e.hash_mask, er = e => { let t = e.state, n = t.pending; n > e.avail_out && (n = e.avail_out), n !== 0 && (e.output.set(t.pending_buf.subarray(t.pending_out, t.pending_out + n), e.next_out), e.next_out += n, t.pending_out += n, e.total_out += n, e.avail_out -= n, t.pending -= n, t.pending === 0 && (t.pending_out = 0)) }, tr = (e, t) => { nn(e, e.block_start >= 0 ? e.block_start : -1, e.strstart - e.block_start, t), e.block_start = e.strstart, er(e.strm) }, nr = (e, t) => { e.pending_buf[e.pending++] = t }, rr = (e, t) => { e.pending_buf[e.pending++] = t >>> 8 & 255, e.pending_buf[e.pending++] = t & 255 }, ir = (e, t, n, r) => { let i = e.avail_in; return i > r && (i = r), i === 0 ? 0 : (e.avail_in -= i, t.set(e.input.subarray(e.next_in, e.next_in + i), n), e.state.wrap === 1 ? e.adler = Yt(e.adler, t, i, n) : e.state.wrap === 2 && (e.adler = Zt(e.adler, t, i, n)), e.next_in += i, e.total_in += i, i) }, ar = (e, t) => { let n = e.max_chain_length, r = e.strstart, i, a, o = e.prev_length, s = e.nice_match, c = e.strstart > e.w_size - Pn ? e.strstart - (e.w_size - Pn) : 0, l = e.window, u = e.w_mask, d = e.prev, f = e.strstart + Nn, p = l[r + o - 1], m = l[r + o]; e.prev_length >= e.good_match && (n >>= 2), s > e.lookahead && (s = e.lookahead); do { if (i = t, l[i + o] !== m || l[i + o - 1] !== p || l[i] !== l[r] || l[++i] !== l[r + 1]) continue; r += 2, i++; do; while (l[++r] === l[++i] && l[++r] === l[++i] && l[++r] === l[++i] && l[++r] === l[++i] && l[++r] === l[++i] && l[++r] === l[++i] && l[++r] === l[++i] && l[++r] === l[++i] && r < f); if (a = Nn - (f - r), r = f - Nn, a > o) { if (e.match_start = t, o = a, a >= s) break; p = l[r + o - 1], m = l[r + o] } } while ((t = d[t & u]) > c && --n !== 0); return o <= e.lookahead ? o : e.lookahead }, or = e => { let t = e.w_size, n, r, i; do { if (r = e.window_size - e.lookahead - e.strstart, e.strstart >= t + (t - Pn) && (e.window.set(e.window.subarray(t, t + t - r), 0), e.match_start -= t, e.strstart -= t, e.block_start -= t, e.insert > e.strstart && (e.insert = e.strstart), Qn(e), r += t), e.strm.avail_in === 0) break; if (n = ir(e.strm, e.window, e.strstart + e.lookahead, r), e.lookahead += n, e.lookahead + e.insert >= Mn) for (i = e.strstart - e.insert, e.ins_h = e.window[i], e.ins_h = $n(e, e.ins_h, e.window[i + 1]); e.insert && (e.ins_h = $n(e, e.ins_h, e.window[i + Mn - 1]), e.prev[i & e.w_mask] = e.head[e.ins_h], e.head[e.ins_h] = i, i++, e.insert--, !(e.lookahead + e.insert < Mn));); } while (e.lookahead < Pn && e.strm.avail_in !== 0) }, sr = (e, t) => { let n = e.pending_buf_size - 5 > e.w_size ? e.w_size : e.pending_buf_size - 5, r, i, a, o = 0, s = e.strm.avail_in; do { if (r = 65535, a = e.bi_valid + 42 >> 3, e.strm.avail_out < a || (a = e.strm.avail_out - a, i = e.strstart - e.block_start, r > i + e.strm.avail_in && (r = i + e.strm.avail_in), r > a && (r = a), r < n && (r === 0 && t !== ln || t === on || r !== i + e.strm.avail_in))) break; o = t === ln && r === i + e.strm.avail_in ? 1 : 0, tn(e, 0, 0, o), e.pending_buf[e.pending - 4] = r, e.pending_buf[e.pending - 3] = r >> 8, e.pending_buf[e.pending - 2] = ~r, e.pending_buf[e.pending - 1] = ~r >> 8, er(e.strm), i && (i > r && (i = r), e.strm.output.set(e.window.subarray(e.block_start, e.block_start + i), e.strm.next_out), e.strm.next_out += i, e.strm.avail_out -= i, e.strm.total_out += i, e.block_start += i, r -= i), r && (ir(e.strm, e.strm.output, e.strm.next_out, r), e.strm.next_out += r, e.strm.avail_out -= r, e.strm.total_out += r) } while (o === 0); return s -= e.strm.avail_in, s && (s >= e.w_size ? (e.matches = 2, e.window.set(e.strm.input.subarray(e.strm.next_in - e.w_size, e.strm.next_in), 0), e.strstart = e.w_size, e.insert = e.strstart) : (e.window_size - e.strstart <= s && (e.strstart -= e.w_size, e.window.set(e.window.subarray(e.w_size, e.w_size + e.strstart), 0), e.matches < 2 && e.matches++, e.insert > e.strstart && (e.insert = e.strstart)), e.window.set(e.strm.input.subarray(e.strm.next_in - s, e.strm.next_in), e.strstart), e.strstart += s, e.insert += s > e.w_size - e.insert ? e.w_size - e.insert : s), e.block_start = e.strstart), e.high_water < e.strstart && (e.high_water = e.strstart), o ? qn : t !== on && t !== ln && e.strm.avail_in === 0 && e.strstart === e.block_start ? Gn : (a = e.window_size - e.strstart, e.strm.avail_in > a && e.block_start >= e.w_size && (e.block_start -= e.w_size, e.strstart -= e.w_size, e.window.set(e.window.subarray(e.w_size, e.w_size + e.strstart), 0), e.matches < 2 && e.matches++, a += e.w_size, e.insert > e.strstart && (e.insert = e.strstart)), a > e.strm.avail_in && (a = e.strm.avail_in), a && (ir(e.strm, e.window, e.strstart, a), e.strstart += a, e.insert += a > e.w_size - e.insert ? e.w_size - e.insert : a), e.high_water < e.strstart && (e.high_water = e.strstart), a = e.bi_valid + 42 >> 3, a = e.pending_buf_size - a > 65535 ? 65535 : e.pending_buf_size - a, n = a > e.w_size ? e.w_size : a, i = e.strstart - e.block_start, (i >= n || (i || t === ln) && t !== on && e.strm.avail_in === 0 && i <= a) && (r = i > a ? a : i, o = t === ln && e.strm.avail_in === 0 && r === i ? 1 : 0, tn(e, e.block_start, r, o), e.block_start += r, er(e.strm)), o ? Kn : Wn) }, cr = (e, t) => { let n, r; for (; ;) { if (e.lookahead < Pn) { if (or(e), e.lookahead < Pn && t === on) return Wn; if (e.lookahead === 0) break } if (n = 0, e.lookahead >= Mn && (e.ins_h = $n(e, e.ins_h, e.window[e.strstart + Mn - 1]), n = e.prev[e.strstart & e.w_mask] = e.head[e.ins_h], e.head[e.ins_h] = e.strstart), n !== 0 && e.strstart - n <= e.w_size - Pn && (e.match_length = ar(e, n)), e.match_length >= Mn) if (r = rn(e, e.strstart - e.match_start, e.match_length - Mn), e.lookahead -= e.match_length, e.match_length <= e.max_lazy_match && e.lookahead >= Mn) { e.match_length--; do e.strstart++, e.ins_h = $n(e, e.ins_h, e.window[e.strstart + Mn - 1]), n = e.prev[e.strstart & e.w_mask] = e.head[e.ins_h], e.head[e.ins_h] = e.strstart; while (--e.match_length !== 0); e.strstart++ } else e.strstart += e.match_length, e.match_length = 0, e.ins_h = e.window[e.strstart], e.ins_h = $n(e, e.ins_h, e.window[e.strstart + 1]); else r = rn(e, 0, e.window[e.strstart]), e.lookahead--, e.strstart++; if (r && (tr(e, !1), e.strm.avail_out === 0)) return Wn } return e.insert = e.strstart < Mn - 1 ? e.strstart : Mn - 1, t === ln ? (tr(e, !0), e.strm.avail_out === 0 ? Kn : qn) : e.sym_next && (tr(e, !1), e.strm.avail_out === 0) ? Wn : Gn }, lr = (e, t) => { let n, r, i; for (; ;) { if (e.lookahead < Pn) { if (or(e), e.lookahead < Pn && t === on) return Wn; if (e.lookahead === 0) break } if (n = 0, e.lookahead >= Mn && (e.ins_h = $n(e, e.ins_h, e.window[e.strstart + Mn - 1]), n = e.prev[e.strstart & e.w_mask] = e.head[e.ins_h], e.head[e.ins_h] = e.strstart), e.prev_length = e.match_length, e.prev_match = e.match_start, e.match_length = Mn - 1, n !== 0 && e.prev_length < e.max_lazy_match && e.strstart - n <= e.w_size - Pn && (e.match_length = ar(e, n), e.match_length <= 5 && (e.strategy === _n || e.match_length === Mn && e.strstart - e.match_start > 4096) && (e.match_length = Mn - 1)), e.prev_length >= Mn && e.match_length <= e.prev_length) { i = e.strstart + e.lookahead - Mn, r = rn(e, e.strstart - 1 - e.prev_match, e.prev_length - Mn), e.lookahead -= e.prev_length - 1, e.prev_length -= 2; do ++e.strstart <= i && (e.ins_h = $n(e, e.ins_h, e.window[e.strstart + Mn - 1]), n = e.prev[e.strstart & e.w_mask] = e.head[e.ins_h], e.head[e.ins_h] = e.strstart); while (--e.prev_length !== 0); if (e.match_available = 0, e.match_length = Mn - 1, e.strstart++, r && (tr(e, !1), e.strm.avail_out === 0)) return Wn } else if (e.match_available) { if (r = rn(e, 0, e.window[e.strstart - 1]), r && tr(e, !1), e.strstart++, e.lookahead--, e.strm.avail_out === 0) return Wn } else e.match_available = 1, e.strstart++, e.lookahead-- } return e.match_available &&= (r = rn(e, 0, e.window[e.strstart - 1]), 0), e.insert = e.strstart < Mn - 1 ? e.strstart : Mn - 1, t === ln ? (tr(e, !0), e.strm.avail_out === 0 ? Kn : qn) : e.sym_next && (tr(e, !1), e.strm.avail_out === 0) ? Wn : Gn }, ur = (e, t) => { let n, r, i, a, o = e.window; for (; ;) { if (e.lookahead <= Nn) { if (or(e), e.lookahead <= Nn && t === on) return Wn; if (e.lookahead === 0) break } if (e.match_length = 0, e.lookahead >= Mn && e.strstart > 0 && (i = e.strstart - 1, r = o[i], r === o[++i] && r === o[++i] && r === o[++i])) { a = e.strstart + Nn; do; while (r === o[++i] && r === o[++i] && r === o[++i] && r === o[++i] && r === o[++i] && r === o[++i] && r === o[++i] && r === o[++i] && i < a); e.match_length = Nn - (a - i), e.match_length > e.lookahead && (e.match_length = e.lookahead) } if (e.match_length >= Mn ? (n = rn(e, 1, e.match_length - Mn), e.lookahead -= e.match_length, e.strstart += e.match_length, e.match_length = 0) : (n = rn(e, 0, e.window[e.strstart]), e.lookahead--, e.strstart++), n && (tr(e, !1), e.strm.avail_out === 0)) return Wn } return e.insert = 0, t === ln ? (tr(e, !0), e.strm.avail_out === 0 ? Kn : qn) : e.sym_next && (tr(e, !1), e.strm.avail_out === 0) ? Wn : Gn }, dr = (e, t) => { let n; for (; ;) { if (e.lookahead === 0 && (or(e), e.lookahead === 0)) { if (t === on) return Wn; break } if (e.match_length = 0, n = rn(e, 0, e.window[e.strstart]), e.lookahead--, e.strstart++, n && (tr(e, !1), e.strm.avail_out === 0)) return Wn } return e.insert = 0, t === ln ? (tr(e, !0), e.strm.avail_out === 0 ? Kn : qn) : e.sym_next && (tr(e, !1), e.strm.avail_out === 0) ? Wn : Gn }; function fr(e, t, n, r, i) { this.good_length = e, this.max_lazy = t, this.nice_length = n, this.max_chain = r, this.func = i } var pr = [new fr(0, 0, 0, 0, sr), new fr(4, 4, 8, 4, cr), new fr(4, 5, 16, 8, cr), new fr(4, 6, 32, 32, cr), new fr(4, 4, 16, 16, lr), new fr(8, 16, 32, 32, lr), new fr(8, 16, 128, 128, lr), new fr(8, 32, 128, 256, lr), new fr(32, 128, 258, 1024, lr), new fr(32, 258, 258, 4096, lr)], mr = e => { e.window_size = 2 * e.w_size, Zn(e.head), e.max_lazy_match = pr[e.level].max_lazy, e.good_match = pr[e.level].good_length, e.nice_match = pr[e.level].nice_length, e.max_chain_length = pr[e.level].max_chain, e.strstart = 0, e.block_start = 0, e.lookahead = 0, e.insert = 0, e.match_length = e.prev_length = Mn - 1, e.match_available = 0, e.ins_h = 0 }; function hr() { this.strm = null, this.status = 0, this.pending_buf = null, this.pending_buf_size = 0, this.pending_out = 0, this.pending = 0, this.wrap = 0, this.gzhead = null, this.gzindex = 0, this.method = Cn, this.last_flush = -1, this.w_size = 0, this.w_bits = 0, this.w_mask = 0, this.window = null, this.window_size = 0, this.prev = null, this.head = null, this.ins_h = 0, this.hash_size = 0, this.hash_bits = 0, this.hash_mask = 0, this.hash_shift = 0, this.block_start = 0, this.match_length = 0, this.prev_match = 0, this.match_available = 0, this.strstart = 0, this.match_start = 0, this.lookahead = 0, this.prev_length = 0, this.max_chain_length = 0, this.max_lazy_match = 0, this.level = 0, this.strategy = 0, this.good_match = 0, this.nice_match = 0, this.dyn_ltree = new Uint16Array(An * 2), this.dyn_dtree = new Uint16Array((2 * On + 1) * 2), this.bl_tree = new Uint16Array((2 * kn + 1) * 2), Zn(this.dyn_ltree), Zn(this.dyn_dtree), Zn(this.bl_tree), this.l_desc = null, this.d_desc = null, this.bl_desc = null, this.bl_count = new Uint16Array(jn + 1), this.heap = new Uint16Array(2 * Dn + 1), Zn(this.heap), this.heap_len = 0, this.heap_max = 0, this.depth = new Uint16Array(2 * Dn + 1), Zn(this.depth), this.sym_buf = 0, this.lit_bufsize = 0, this.sym_next = 0, this.sym_end = 0, this.opt_len = 0, this.static_len = 0, this.matches = 0, this.insert = 0, this.bi_buf = 0, this.bi_valid = 0 } var gr = e => { if (!e) return 1; let t = e.state; return !t || t.strm !== e || t.status !== In && t.status !== Ln && t.status !== Rn && t.status !== zn && t.status !== Bn && t.status !== Vn && t.status !== Hn && t.status !== Un ? 1 : 0 }, _r = e => { if (gr(e)) return Yn(e, pn); e.total_in = e.total_out = 0, e.data_type = Sn; let t = e.state; return t.pending = 0, t.pending_out = 0, t.wrap < 0 && (t.wrap = -t.wrap), t.status = t.wrap === 2 ? Ln : t.wrap ? In : Hn, e.adler = t.wrap === 2 ? 0 : 1, t.last_flush = -2, en(t), dn }, vr = e => { let t = _r(e); return t === dn && mr(e.state), t }, yr = (e, t) => gr(e) || e.state.wrap !== 2 ? pn : (e.state.gzhead = t, dn), br = (e, t, n, r, i, a) => { if (!e) return pn; let o = 1; if (t === gn && (t = 6), r < 0 ? (o = 0, r = -r) : r > 15 && (o = 2, r -= 16), i < 1 || i > wn || n !== Cn || r < 8 || r > 15 || t < 0 || t > 9 || a < 0 || a > bn || r === 8 && o !== 1) return Yn(e, pn); r === 8 && (r = 9); let s = new hr; return e.state = s, s.strm = e, s.status = In, s.wrap = o, s.gzhead = null, s.w_bits = r, s.w_size = 1 << s.w_bits, s.w_mask = s.w_size - 1, s.hash_bits = i + 7, s.hash_size = 1 << s.hash_bits, s.hash_mask = s.hash_size - 1, s.hash_shift = ~~((s.hash_bits + Mn - 1) / Mn), s.window = new Uint8Array(s.w_size * 2), s.head = new Uint16Array(s.hash_size), s.prev = new Uint16Array(s.w_size), s.lit_bufsize = 1 << i + 6, s.pending_buf_size = s.lit_bufsize * 4, s.pending_buf = new Uint8Array(s.pending_buf_size), s.sym_buf = s.lit_bufsize, s.sym_end = (s.lit_bufsize - 1) * 3, s.level = t, s.strategy = a, s.method = n, vr(e) }, xr = { deflateInit: (e, t) => br(e, t, Cn, Tn, En, xn), deflateInit2: br, deflateReset: vr, deflateResetKeep: _r, deflateSetHeader: yr, deflate: (e, t) => { if (gr(e) || t > un || t < 0) return e ? Yn(e, pn) : pn; let n = e.state; if (!e.output || e.avail_in !== 0 && !e.input || n.status === Un && t !== ln) return Yn(e, e.avail_out === 0 ? hn : pn); let r = n.last_flush; if (n.last_flush = t, n.pending !== 0) { if (er(e), e.avail_out === 0) return n.last_flush = -1, dn } else if (e.avail_in === 0 && Xn(t) <= Xn(r) && t !== ln) return Yn(e, hn); if (n.status === Un && e.avail_in !== 0) return Yn(e, hn); if (n.status === In && n.wrap === 0 && (n.status = Hn), n.status === In) { let t = Cn + (n.w_bits - 8 << 4) << 8, r = -1; if (r = n.strategy >= vn || n.level < 2 ? 0 : n.level < 6 ? 1 : n.level === 6 ? 2 : 3, t |= r << 6, n.strstart !== 0 && (t |= Fn), t += 31 - t % 31, rr(n, t), n.strstart !== 0 && (rr(n, e.adler >>> 16), rr(n, e.adler & 65535)), e.adler = 1, n.status = Hn, er(e), n.pending !== 0) return n.last_flush = -1, dn } if (n.status === Ln) { if (e.adler = 0, nr(n, 31), nr(n, 139), nr(n, 8), n.gzhead) nr(n, (n.gzhead.text ? 1 : 0) + (n.gzhead.hcrc ? 2 : 0) + (n.gzhead.extra ? 4 : 0) + (n.gzhead.name ? 8 : 0) + (n.gzhead.comment ? 16 : 0)), nr(n, n.gzhead.time & 255), nr(n, n.gzhead.time >> 8 & 255), nr(n, n.gzhead.time >> 16 & 255), nr(n, n.gzhead.time >> 24 & 255), nr(n, n.level === 9 ? 2 : n.strategy >= vn || n.level < 2 ? 4 : 0), nr(n, n.gzhead.os & 255), n.gzhead.extra && n.gzhead.extra.length && (nr(n, n.gzhead.extra.length & 255), nr(n, n.gzhead.extra.length >> 8 & 255)), n.gzhead.hcrc && (e.adler = Zt(e.adler, n.pending_buf, n.pending, 0)), n.gzindex = 0, n.status = Rn; else if (nr(n, 0), nr(n, 0), nr(n, 0), nr(n, 0), nr(n, 0), nr(n, n.level === 9 ? 2 : n.strategy >= vn || n.level < 2 ? 4 : 0), nr(n, Jn), n.status = Hn, er(e), n.pending !== 0) return n.last_flush = -1, dn } if (n.status === Rn) { if (n.gzhead.extra) { let t = n.pending, r = (n.gzhead.extra.length & 65535) - n.gzindex; for (; n.pending + r > n.pending_buf_size;) { let i = n.pending_buf_size - n.pending; if (n.pending_buf.set(n.gzhead.extra.subarray(n.gzindex, n.gzindex + i), n.pending), n.pending = n.pending_buf_size, n.gzhead.hcrc && n.pending > t && (e.adler = Zt(e.adler, n.pending_buf, n.pending - t, t)), n.gzindex += i, er(e), n.pending !== 0) return n.last_flush = -1, dn; t = 0, r -= i } let i = new Uint8Array(n.gzhead.extra); n.pending_buf.set(i.subarray(n.gzindex, n.gzindex + r), n.pending), n.pending += r, n.gzhead.hcrc && n.pending > t && (e.adler = Zt(e.adler, n.pending_buf, n.pending - t, t)), n.gzindex = 0 } n.status = zn } if (n.status === zn) { if (n.gzhead.name) { let t = n.pending, r; do { if (n.pending === n.pending_buf_size) { if (n.gzhead.hcrc && n.pending > t && (e.adler = Zt(e.adler, n.pending_buf, n.pending - t, t)), er(e), n.pending !== 0) return n.last_flush = -1, dn; t = 0 } r = n.gzindex < n.gzhead.name.length ? n.gzhead.name.charCodeAt(n.gzindex++) & 255 : 0, nr(n, r) } while (r !== 0); n.gzhead.hcrc && n.pending > t && (e.adler = Zt(e.adler, n.pending_buf, n.pending - t, t)), n.gzindex = 0 } n.status = Bn } if (n.status === Bn) { if (n.gzhead.comment) { let t = n.pending, r; do { if (n.pending === n.pending_buf_size) { if (n.gzhead.hcrc && n.pending > t && (e.adler = Zt(e.adler, n.pending_buf, n.pending - t, t)), er(e), n.pending !== 0) return n.last_flush = -1, dn; t = 0 } r = n.gzindex < n.gzhead.comment.length ? n.gzhead.comment.charCodeAt(n.gzindex++) & 255 : 0, nr(n, r) } while (r !== 0); n.gzhead.hcrc && n.pending > t && (e.adler = Zt(e.adler, n.pending_buf, n.pending - t, t)) } n.status = Vn } if (n.status === Vn) { if (n.gzhead.hcrc) { if (n.pending + 2 > n.pending_buf_size && (er(e), n.pending !== 0)) return n.last_flush = -1, dn; nr(n, e.adler & 255), nr(n, e.adler >> 8 & 255), e.adler = 0 } if (n.status = Hn, er(e), n.pending !== 0) return n.last_flush = -1, dn } if (e.avail_in !== 0 || n.lookahead !== 0 || t !== on && n.status !== Un) { let r = n.level === 0 ? sr(n, t) : n.strategy === vn ? dr(n, t) : n.strategy === yn ? ur(n, t) : pr[n.level].func(n, t); if ((r === Kn || r === qn) && (n.status = Un), r === Wn || r === Kn) return e.avail_out === 0 && (n.last_flush = -1), dn; if (r === Gn && (t === sn ? an(n) : t !== un && (tn(n, 0, 0, !1), t === cn && (Zn(n.head), n.lookahead === 0 && (n.strstart = 0, n.block_start = 0, n.insert = 0))), er(e), e.avail_out === 0)) return n.last_flush = -1, dn } return t === ln ? n.wrap <= 0 ? fn : (n.wrap === 2 ? (nr(n, e.adler & 255), nr(n, e.adler >> 8 & 255), nr(n, e.adler >> 16 & 255), nr(n, e.adler >> 24 & 255), nr(n, e.total_in & 255), nr(n, e.total_in >> 8 & 255), nr(n, e.total_in >> 16 & 255), nr(n, e.total_in >> 24 & 255)) : (rr(n, e.adler >>> 16), rr(n, e.adler & 65535)), er(e), n.wrap > 0 && (n.wrap = -n.wrap), n.pending === 0 ? fn : dn) : dn }, deflateEnd: e => { if (gr(e)) return pn; let t = e.state.status; return e.state = null, t === Hn ? Yn(e, mn) : dn }, deflateSetDictionary: (e, t) => { let n = t.length; if (gr(e)) return pn; let r = e.state, i = r.wrap; if (i === 2 || i === 1 && r.status !== In || r.lookahead) return pn; if (i === 1 && (e.adler = Yt(e.adler, t, n, 0)), r.wrap = 0, n >= r.w_size) { i === 0 && (Zn(r.head), r.strstart = 0, r.block_start = 0, r.insert = 0); let e = new Uint8Array(r.w_size); e.set(t.subarray(n - r.w_size, n), 0), t = e, n = r.w_size } let a = e.avail_in, o = e.next_in, s = e.input; for (e.avail_in = n, e.next_in = 0, e.input = t, or(r); r.lookahead >= Mn;) { let e = r.strstart, t = r.lookahead - (Mn - 1); do r.ins_h = $n(r, r.ins_h, r.window[e + Mn - 1]), r.prev[e & r.w_mask] = r.head[r.ins_h], r.head[r.ins_h] = e, e++; while (--t); r.strstart = e, r.lookahead = Mn - 1, or(r) } return r.strstart += r.lookahead, r.block_start = r.strstart, r.insert = r.lookahead, r.lookahead = 0, r.match_length = r.prev_length = Mn - 1, r.match_available = 0, e.next_in = o, e.input = s, e.avail_in = a, r.wrap = i, dn }, deflateInfo: `pako deflate (from Nodeca project)` }, Sr = (e, t) => Object.prototype.hasOwnProperty.call(e, t), Cr = { assign: function (e) { let t = Array.prototype.slice.call(arguments, 1); for (; t.length;) { let n = t.shift(); if (n) { if (typeof n != `object`) throw TypeError(n + `must be non-object`); for (let t in n) Sr(n, t) && (e[t] = n[t]) } } return e }, flattenChunks: e => { let t = 0; for (let n = 0, r = e.length; n < r; n++)t += e[n].length; let n = new Uint8Array(t); for (let t = 0, r = 0, i = e.length; t < i; t++) { let i = e[t]; n.set(i, r), r += i.length } return n } }, wr = !0; try { String.fromCharCode.apply(null, new Uint8Array(1)) } catch { wr = !1 } var Tr = new Uint8Array(256); for (let e = 0; e < 256; e++)Tr[e] = e >= 252 ? 6 : e >= 248 ? 5 : e >= 240 ? 4 : e >= 224 ? 3 : e >= 192 ? 2 : 1; Tr[254] = Tr[254] = 1; var Er = e => { if (typeof TextEncoder == `function` && TextEncoder.prototype.encode) return new TextEncoder().encode(e); let t, n, r, i, a, o = e.length, s = 0; for (i = 0; i < o; i++)n = e.charCodeAt(i), (n & 64512) == 55296 && i + 1 < o && (r = e.charCodeAt(i + 1), (r & 64512) == 56320 && (n = 65536 + (n - 55296 << 10) + (r - 56320), i++)), s += n < 128 ? 1 : n < 2048 ? 2 : n < 65536 ? 3 : 4; for (t = new Uint8Array(s), a = 0, i = 0; a < s; i++)n = e.charCodeAt(i), (n & 64512) == 55296 && i + 1 < o && (r = e.charCodeAt(i + 1), (r & 64512) == 56320 && (n = 65536 + (n - 55296 << 10) + (r - 56320), i++)), n < 128 ? t[a++] = n : n < 2048 ? (t[a++] = 192 | n >>> 6, t[a++] = 128 | n & 63) : n < 65536 ? (t[a++] = 224 | n >>> 12, t[a++] = 128 | n >>> 6 & 63, t[a++] = 128 | n & 63) : (t[a++] = 240 | n >>> 18, t[a++] = 128 | n >>> 12 & 63, t[a++] = 128 | n >>> 6 & 63, t[a++] = 128 | n & 63); return t }, Dr = (e, t) => { if (t < 65534 && e.subarray && wr) return String.fromCharCode.apply(null, e.length === t ? e : e.subarray(0, t)); let n = ``; for (let r = 0; r < t; r++)n += String.fromCharCode(e[r]); return n }, Or = { string2buf: Er, buf2string: (e, t) => { let n = t || e.length; if (typeof TextDecoder == `function` && TextDecoder.prototype.decode) return new TextDecoder().decode(e.subarray(0, t)); let r, i, a = Array(n * 2); for (i = 0, r = 0; r < n;) { let t = e[r++]; if (t < 128) { a[i++] = t; continue } let o = Tr[t]; if (o > 4) { a[i++] = 65533, r += o - 1; continue } for (t &= o === 2 ? 31 : o === 3 ? 15 : 7; o > 1 && r < n;)t = t << 6 | e[r++] & 63, o--; if (o > 1) { a[i++] = 65533; continue } t < 65536 ? a[i++] = t : (t -= 65536, a[i++] = 55296 | t >> 10 & 1023, a[i++] = 56320 | t & 1023) } return Dr(a, i) }, utf8border: (e, t) => { t ||= e.length, t > e.length && (t = e.length); let n = t - 1; for (; n >= 0 && (e[n] & 192) == 128;)n--; return n < 0 || n === 0 ? t : n + Tr[e[n]] > t ? n : t } }; function kr() { this.input = null, this.next_in = 0, this.avail_in = 0, this.total_in = 0, this.output = null, this.next_out = 0, this.avail_out = 0, this.total_out = 0, this.msg = ``, this.state = null, this.data_type = 2, this.adler = 0 } var Ar = kr, jr = Object.prototype.toString, { Z_NO_FLUSH: Mr, Z_SYNC_FLUSH: Nr, Z_FULL_FLUSH: Pr, Z_FINISH: Fr, Z_OK: Ir, Z_STREAM_END: Lr, Z_DEFAULT_COMPRESSION: Rr, Z_DEFAULT_STRATEGY: zr, Z_DEFLATED: Br } = $t; function Vr(e) { this.options = Cr.assign({ level: Rr, method: Br, chunkSize: 16384, windowBits: 15, memLevel: 8, strategy: zr }, e || {}); let t = this.options; t.raw && t.windowBits > 0 ? t.windowBits = -t.windowBits : t.gzip && t.windowBits > 0 && t.windowBits < 16 && (t.windowBits += 16), this.err = 0, this.msg = ``, this.ended = !1, this.chunks = [], this.strm = new Ar, this.strm.avail_out = 0; let n = xr.deflateInit2(this.strm, t.level, t.method, t.windowBits, t.memLevel, t.strategy); if (n !== Ir) throw Error(Qt[n]); if (t.header && xr.deflateSetHeader(this.strm, t.header), t.dictionary) { let e; if (e = typeof t.dictionary == `string` ? Or.string2buf(t.dictionary) : jr.call(t.dictionary) === `[object ArrayBuffer]` ? new Uint8Array(t.dictionary) : t.dictionary, n = xr.deflateSetDictionary(this.strm, e), n !== Ir) throw Error(Qt[n]); this._dict_set = !0 } } Vr.prototype.push = function (e, t) { let n = this.strm, r = this.options.chunkSize, i, a; if (this.ended) return !1; for (a = t === ~~t ? t : t === !0 ? Fr : Mr, typeof e == `string` ? n.input = Or.string2buf(e) : jr.call(e) === `[object ArrayBuffer]` ? n.input = new Uint8Array(e) : n.input = e, n.next_in = 0, n.avail_in = n.input.length; ;) { if (n.avail_out === 0 && (n.output = new Uint8Array(r), n.next_out = 0, n.avail_out = r), (a === Nr || a === Pr) && n.avail_out <= 6) { this.onData(n.output.subarray(0, n.next_out)), n.avail_out = 0; continue } if (i = xr.deflate(n, a), i === Lr) return n.next_out > 0 && this.onData(n.output.subarray(0, n.next_out)), i = xr.deflateEnd(this.strm), this.onEnd(i), this.ended = !0, i === Ir; if (n.avail_out === 0) { this.onData(n.output); continue } if (a > 0 && n.next_out > 0) { this.onData(n.output.subarray(0, n.next_out)), n.avail_out = 0; continue } if (n.avail_in === 0) break } return !0 }, Vr.prototype.onData = function (e) { this.chunks.push(e) }, Vr.prototype.onEnd = function (e) { e === Ir && (this.result = Cr.flattenChunks(this.chunks)), this.chunks = [], this.err = e, this.msg = this.strm.msg }; function Hr(e, t) { let n = new Vr(t); if (n.push(e, !0), n.err) throw n.msg || Qt[n.err]; return n.result } function Ur(e, t) { return t ||= {}, t.raw = !0, Hr(e, t) } function Wr(e, t) { return t ||= {}, t.gzip = !0, Hr(e, t) } var Gr = { Deflate: Vr, deflate: Hr, deflateRaw: Ur, gzip: Wr, constants: $t }, Kr = 16209, qr = 16191, Jr = function (e, t) { let n, r, i, a, o, s, c, l, u, d, f, p, m, h, g, _, v, y, b, x, S, C, w, T, E = e.state; n = e.next_in, w = e.input, r = n + (e.avail_in - 5), i = e.next_out, T = e.output, a = i - (t - e.avail_out), o = i + (e.avail_out - 257), s = E.dmax, c = E.wsize, l = E.whave, u = E.wnext, d = E.window, f = E.hold, p = E.bits, m = E.lencode, h = E.distcode, g = (1 << E.lenbits) - 1, _ = (1 << E.distbits) - 1; top: do { p < 15 && (f += w[n++] << p, p += 8, f += w[n++] << p, p += 8), v = m[f & g]; dolen: for (; ;) { if (y = v >>> 24, f >>>= y, p -= y, y = v >>> 16 & 255, y === 0) T[i++] = v & 65535; else if (y & 16) { b = v & 65535, y &= 15, y && (p < y && (f += w[n++] << p, p += 8), b += f & (1 << y) - 1, f >>>= y, p -= y), p < 15 && (f += w[n++] << p, p += 8, f += w[n++] << p, p += 8), v = h[f & _]; dodist: for (; ;) { if (y = v >>> 24, f >>>= y, p -= y, y = v >>> 16 & 255, y & 16) { if (x = v & 65535, y &= 15, p < y && (f += w[n++] << p, p += 8, p < y && (f += w[n++] << p, p += 8)), x += f & (1 << y) - 1, x > s) { e.msg = `invalid distance too far back`, E.mode = Kr; break top } if (f >>>= y, p -= y, y = i - a, x > y) { if (y = x - y, y > l && E.sane) { e.msg = `invalid distance too far back`, E.mode = Kr; break top } if (S = 0, C = d, u === 0) { if (S += c - y, y < b) { b -= y; do T[i++] = d[S++]; while (--y); S = i - x, C = T } } else if (u < y) { if (S += c + u - y, y -= u, y < b) { b -= y; do T[i++] = d[S++]; while (--y); if (S = 0, u < b) { y = u, b -= y; do T[i++] = d[S++]; while (--y); S = i - x, C = T } } } else if (S += u - y, y < b) { b -= y; do T[i++] = d[S++]; while (--y); S = i - x, C = T } for (; b > 2;)T[i++] = C[S++], T[i++] = C[S++], T[i++] = C[S++], b -= 3; b && (T[i++] = C[S++], b > 1 && (T[i++] = C[S++])) } else { S = i - x; do T[i++] = T[S++], T[i++] = T[S++], T[i++] = T[S++], b -= 3; while (b > 2); b && (T[i++] = T[S++], b > 1 && (T[i++] = T[S++])) } } else if (y & 64) { e.msg = `invalid distance code`, E.mode = Kr; break top } else { v = h[(v & 65535) + (f & (1 << y) - 1)]; continue dodist } break } } else if (!(y & 64)) { v = m[(v & 65535) + (f & (1 << y) - 1)]; continue dolen } else if (y & 32) { E.mode = qr; break top } else { e.msg = `invalid literal/length code`, E.mode = Kr; break top } break } } while (n < r && i < o); b = p >> 3, n -= b, p -= b << 3, f &= (1 << p) - 1, e.next_in = n, e.next_out = i, e.avail_in = n < r ? 5 + (r - n) : 5 - (n - r), e.avail_out = i < o ? 257 + (o - i) : 257 - (i - o), E.hold = f, E.bits = p }, Yr = 15, Xr = 852, Zr = 592, Qr = 0, $r = 1, ei = 2, ti = new Uint16Array([3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258, 0, 0]), ni = new Uint8Array([16, 16, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 18, 18, 18, 18, 19, 19, 19, 19, 20, 20, 20, 20, 21, 21, 21, 21, 16, 72, 78]), ri = new Uint16Array([1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577, 0, 0]), ii = new Uint8Array([16, 16, 16, 16, 17, 17, 18, 18, 19, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 24, 25, 25, 26, 26, 27, 27, 28, 28, 29, 29, 64, 64]), ai = (e, t, n, r, i, a, o, s) => { let c = s.bits, l = 0, u = 0, d = 0, f = 0, p = 0, m = 0, h = 0, g = 0, _ = 0, v = 0, y, b, x, S, C, w = null, T, E = new Uint16Array(Yr + 1), D = new Uint16Array(Yr + 1), O = null, k, A, j; for (l = 0; l <= Yr; l++)E[l] = 0; for (u = 0; u < r; u++)E[t[n + u]]++; for (p = c, f = Yr; f >= 1 && E[f] === 0; f--); if (p > f && (p = f), f === 0) return i[a++] = 20971520, i[a++] = 20971520, s.bits = 1, 0; for (d = 1; d < f && E[d] === 0; d++); for (p < d && (p = d), g = 1, l = 1; l <= Yr; l++)if (g <<= 1, g -= E[l], g < 0) return -1; if (g > 0 && (e === Qr || f !== 1)) return -1; for (D[1] = 0, l = 1; l < Yr; l++)D[l + 1] = D[l] + E[l]; for (u = 0; u < r; u++)t[n + u] !== 0 && (o[D[t[n + u]]++] = u); if (e === Qr ? (w = O = o, T = 20) : e === $r ? (w = ti, O = ni, T = 257) : (w = ri, O = ii, T = 0), v = 0, u = 0, l = d, C = a, m = p, h = 0, x = -1, _ = 1 << p, S = _ - 1, e === $r && _ > Xr || e === ei && _ > Zr) return 1; for (; ;) { k = l - h, o[u] + 1 < T ? (A = 0, j = o[u]) : o[u] >= T ? (A = O[o[u] - T], j = w[o[u] - T]) : (A = 96, j = 0), y = 1 << l - h, b = 1 << m, d = b; do b -= y, i[C + (v >> h) + b] = k << 24 | A << 16 | j | 0; while (b !== 0); for (y = 1 << l - 1; v & y;)y >>= 1; if (y === 0 ? v = 0 : (v &= y - 1, v += y), u++, --E[l] === 0) { if (l === f) break; l = t[n + o[u]] } if (l > p && (v & S) !== x) { for (h === 0 && (h = p), C += d, m = l - h, g = 1 << m; m + h < f && (g -= E[m + h], !(g <= 0));)m++, g <<= 1; if (_ += 1 << m, e === $r && _ > Xr || e === ei && _ > Zr) return 1; x = v & S, i[x] = p << 24 | m << 16 | C - a | 0 } } return v !== 0 && (i[C + v] = l - h << 24 | 4194304), s.bits = p, 0 }, oi = 0, si = 1, ci = 2, { Z_FINISH: li, Z_BLOCK: ui, Z_TREES: di, Z_OK: fi, Z_STREAM_END: pi, Z_NEED_DICT: mi, Z_STREAM_ERROR: hi, Z_DATA_ERROR: gi, Z_MEM_ERROR: _i, Z_BUF_ERROR: vi, Z_DEFLATED: yi } = $t, bi = 16180, xi = 16181, Si = 16182, Ci = 16183, wi = 16184, Ti = 16185, Ei = 16186, Di = 16187, Oi = 16188, ki = 16189, Ai = 16190, ji = 16191, Mi = 16192, Ni = 16193, Pi = 16194, Fi = 16195, Ii = 16196, Li = 16197, Ri = 16198, zi = 16199, Bi = 16200, Vi = 16201, Hi = 16202, Ui = 16203, Wi = 16204, Gi = 16205, Ki = 16206, qi = 16207, Ji = 16208, Yi = 16209, Xi = 16210, Zi = 16211, Qi = 852, $i = 592, ea = 15, ta = e => (e >>> 24 & 255) + (e >>> 8 & 65280) + ((e & 65280) << 8) + ((e & 255) << 24); function na() { this.strm = null, this.mode = 0, this.last = !1, this.wrap = 0, this.havedict = !1, this.flags = 0, this.dmax = 0, this.check = 0, this.total = 0, this.head = null, this.wbits = 0, this.wsize = 0, this.whave = 0, this.wnext = 0, this.window = null, this.hold = 0, this.bits = 0, this.length = 0, this.offset = 0, this.extra = 0, this.lencode = null, this.distcode = null, this.lenbits = 0, this.distbits = 0, this.ncode = 0, this.nlen = 0, this.ndist = 0, this.have = 0, this.next = null, this.lens = new Uint16Array(320), this.work = new Uint16Array(288), this.lendyn = null, this.distdyn = null, this.sane = 0, this.back = 0, this.was = 0 } var ra = e => { if (!e) return 1; let t = e.state; return !t || t.strm !== e || t.mode < bi || t.mode > Zi ? 1 : 0 }, ia = e => { if (ra(e)) return hi; let t = e.state; return e.total_in = e.total_out = t.total = 0, e.msg = ``, t.wrap && (e.adler = t.wrap & 1), t.mode = bi, t.last = 0, t.havedict = 0, t.flags = -1, t.dmax = 32768, t.head = null, t.hold = 0, t.bits = 0, t.lencode = t.lendyn = new Int32Array(Qi), t.distcode = t.distdyn = new Int32Array($i), t.sane = 1, t.back = -1, fi }, aa = e => { if (ra(e)) return hi; let t = e.state; return t.wsize = 0, t.whave = 0, t.wnext = 0, ia(e) }, oa = (e, t) => { let n; if (ra(e)) return hi; let r = e.state; return t < 0 ? (n = 0, t = -t) : (n = (t >> 4) + 5, t < 48 && (t &= 15)), t && (t < 8 || t > 15) ? hi : (r.window !== null && r.wbits !== t && (r.window = null), r.wrap = n, r.wbits = t, aa(e)) }, sa = (e, t) => { if (!e) return hi; let n = new na; e.state = n, n.strm = e, n.window = null, n.mode = bi; let r = oa(e, t); return r !== fi && (e.state = null), r }, ca = e => sa(e, ea), la = !0, ua, da, fa = e => { if (la) { ua = new Int32Array(512), da = new Int32Array(32); let t = 0; for (; t < 144;)e.lens[t++] = 8; for (; t < 256;)e.lens[t++] = 9; for (; t < 280;)e.lens[t++] = 7; for (; t < 288;)e.lens[t++] = 8; for (ai(si, e.lens, 0, 288, ua, 0, e.work, { bits: 9 }), t = 0; t < 32;)e.lens[t++] = 5; ai(ci, e.lens, 0, 32, da, 0, e.work, { bits: 5 }), la = !1 } e.lencode = ua, e.lenbits = 9, e.distcode = da, e.distbits = 5 }, pa = (e, t, n, r) => { let i, a = e.state; return a.window === null && (a.wsize = 1 << a.wbits, a.wnext = 0, a.whave = 0, a.window = new Uint8Array(a.wsize)), r >= a.wsize ? (a.window.set(t.subarray(n - a.wsize, n), 0), a.wnext = 0, a.whave = a.wsize) : (i = a.wsize - a.wnext, i > r && (i = r), a.window.set(t.subarray(n - r, n - r + i), a.wnext), r -= i, r ? (a.window.set(t.subarray(n - r, n), 0), a.wnext = r, a.whave = a.wsize) : (a.wnext += i, a.wnext === a.wsize && (a.wnext = 0), a.whave < a.wsize && (a.whave += i))), 0 }, ma = { inflateReset: aa, inflateReset2: oa, inflateResetKeep: ia, inflateInit: ca, inflateInit2: sa, inflate: (e, t) => { let n, r, i, a, o, s, c, l, u, d, f, p, m, h, g = 0, _, v, y, b, x, S, C, w, T = new Uint8Array(4), E, D, O = new Uint8Array([16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]); if (ra(e) || !e.output || !e.input && e.avail_in !== 0) return hi; n = e.state, n.mode === ji && (n.mode = Mi), o = e.next_out, i = e.output, c = e.avail_out, a = e.next_in, r = e.input, s = e.avail_in, l = n.hold, u = n.bits, d = s, f = c, w = fi; inf_leave: for (; ;)switch (n.mode) { case bi: if (n.wrap === 0) { n.mode = Mi; break } for (; u < 16;) { if (s === 0) break inf_leave; s--, l += r[a++] << u, u += 8 } if (n.wrap & 2 && l === 35615) { n.wbits === 0 && (n.wbits = 15), n.check = 0, T[0] = l & 255, T[1] = l >>> 8 & 255, n.check = Zt(n.check, T, 2, 0), l = 0, u = 0, n.mode = xi; break } if (n.head && (n.head.done = !1), !(n.wrap & 1) || (((l & 255) << 8) + (l >> 8)) % 31) { e.msg = `incorrect header check`, n.mode = Yi; break } if ((l & 15) !== yi) { e.msg = `unknown compression method`, n.mode = Yi; break } if (l >>>= 4, u -= 4, C = (l & 15) + 8, n.wbits === 0 && (n.wbits = C), C > 15 || C > n.wbits) { e.msg = `invalid window size`, n.mode = Yi; break } n.dmax = 1 << n.wbits, n.flags = 0, e.adler = n.check = 1, n.mode = l & 512 ? ki : ji, l = 0, u = 0; break; case xi: for (; u < 16;) { if (s === 0) break inf_leave; s--, l += r[a++] << u, u += 8 } if (n.flags = l, (n.flags & 255) !== yi) { e.msg = `unknown compression method`, n.mode = Yi; break } if (n.flags & 57344) { e.msg = `unknown header flags set`, n.mode = Yi; break } n.head && (n.head.text = l >> 8 & 1), n.flags & 512 && n.wrap & 4 && (T[0] = l & 255, T[1] = l >>> 8 & 255, n.check = Zt(n.check, T, 2, 0)), l = 0, u = 0, n.mode = Si; case Si: for (; u < 32;) { if (s === 0) break inf_leave; s--, l += r[a++] << u, u += 8 } n.head && (n.head.time = l), n.flags & 512 && n.wrap & 4 && (T[0] = l & 255, T[1] = l >>> 8 & 255, T[2] = l >>> 16 & 255, T[3] = l >>> 24 & 255, n.check = Zt(n.check, T, 4, 0)), l = 0, u = 0, n.mode = Ci; case Ci: for (; u < 16;) { if (s === 0) break inf_leave; s--, l += r[a++] << u, u += 8 } n.head && (n.head.xflags = l & 255, n.head.os = l >> 8), n.flags & 512 && n.wrap & 4 && (T[0] = l & 255, T[1] = l >>> 8 & 255, n.check = Zt(n.check, T, 2, 0)), l = 0, u = 0, n.mode = wi; case wi: if (n.flags & 1024) { for (; u < 16;) { if (s === 0) break inf_leave; s--, l += r[a++] << u, u += 8 } n.length = l, n.head && (n.head.extra_len = l), n.flags & 512 && n.wrap & 4 && (T[0] = l & 255, T[1] = l >>> 8 & 255, n.check = Zt(n.check, T, 2, 0)), l = 0, u = 0 } else n.head && (n.head.extra = null); n.mode = Ti; case Ti: if (n.flags & 1024 && (p = n.length, p > s && (p = s), p && (n.head && (C = n.head.extra_len - n.length, n.head.extra || (n.head.extra = new Uint8Array(n.head.extra_len)), n.head.extra.set(r.subarray(a, a + p), C)), n.flags & 512 && n.wrap & 4 && (n.check = Zt(n.check, r, p, a)), s -= p, a += p, n.length -= p), n.length)) break inf_leave; n.length = 0, n.mode = Ei; case Ei: if (n.flags & 2048) { if (s === 0) break inf_leave; p = 0; do C = r[a + p++], n.head && C && n.length < 65536 && (n.head.name += String.fromCharCode(C)); while (C && p < s); if (n.flags & 512 && n.wrap & 4 && (n.check = Zt(n.check, r, p, a)), s -= p, a += p, C) break inf_leave } else n.head && (n.head.name = null); n.length = 0, n.mode = Di; case Di: if (n.flags & 4096) { if (s === 0) break inf_leave; p = 0; do C = r[a + p++], n.head && C && n.length < 65536 && (n.head.comment += String.fromCharCode(C)); while (C && p < s); if (n.flags & 512 && n.wrap & 4 && (n.check = Zt(n.check, r, p, a)), s -= p, a += p, C) break inf_leave } else n.head && (n.head.comment = null); n.mode = Oi; case Oi: if (n.flags & 512) { for (; u < 16;) { if (s === 0) break inf_leave; s--, l += r[a++] << u, u += 8 } if (n.wrap & 4 && l !== (n.check & 65535)) { e.msg = `header crc mismatch`, n.mode = Yi; break } l = 0, u = 0 } n.head && (n.head.hcrc = n.flags >> 9 & 1, n.head.done = !0), e.adler = n.check = 0, n.mode = ji; break; case ki: for (; u < 32;) { if (s === 0) break inf_leave; s--, l += r[a++] << u, u += 8 } e.adler = n.check = ta(l), l = 0, u = 0, n.mode = Ai; case Ai: if (n.havedict === 0) return e.next_out = o, e.avail_out = c, e.next_in = a, e.avail_in = s, n.hold = l, n.bits = u, mi; e.adler = n.check = 1, n.mode = ji; case ji: if (t === ui || t === di) break inf_leave; case Mi: if (n.last) { l >>>= u & 7, u -= u & 7, n.mode = Ki; break } for (; u < 3;) { if (s === 0) break inf_leave; s--, l += r[a++] << u, u += 8 } switch (n.last = l & 1, l >>>= 1, --u, l & 3) { case 0: n.mode = Ni; break; case 1: if (fa(n), n.mode = zi, t === di) { l >>>= 2, u -= 2; break inf_leave } break; case 2: n.mode = Ii; break; case 3: e.msg = `invalid block type`, n.mode = Yi }l >>>= 2, u -= 2; break; case Ni: for (l >>>= u & 7, u -= u & 7; u < 32;) { if (s === 0) break inf_leave; s--, l += r[a++] << u, u += 8 } if ((l & 65535) != (l >>> 16 ^ 65535)) { e.msg = `invalid stored block lengths`, n.mode = Yi; break } if (n.length = l & 65535, l = 0, u = 0, n.mode = Pi, t === di) break inf_leave; case Pi: n.mode = Fi; case Fi: if (p = n.length, p) { if (p > s && (p = s), p > c && (p = c), p === 0) break inf_leave; i.set(r.subarray(a, a + p), o), s -= p, a += p, c -= p, o += p, n.length -= p; break } n.mode = ji; break; case Ii: for (; u < 14;) { if (s === 0) break inf_leave; s--, l += r[a++] << u, u += 8 } if (n.nlen = (l & 31) + 257, l >>>= 5, u -= 5, n.ndist = (l & 31) + 1, l >>>= 5, u -= 5, n.ncode = (l & 15) + 4, l >>>= 4, u -= 4, n.nlen > 286 || n.ndist > 30) { e.msg = `too many length or distance symbols`, n.mode = Yi; break } n.have = 0, n.mode = Li; case Li: for (; n.have < n.ncode;) { for (; u < 3;) { if (s === 0) break inf_leave; s--, l += r[a++] << u, u += 8 } n.lens[O[n.have++]] = l & 7, l >>>= 3, u -= 3 } for (; n.have < 19;)n.lens[O[n.have++]] = 0; if (n.lencode = n.lendyn, n.lenbits = 7, E = { bits: n.lenbits }, w = ai(oi, n.lens, 0, 19, n.lencode, 0, n.work, E), n.lenbits = E.bits, w) { e.msg = `invalid code lengths set`, n.mode = Yi; break } n.have = 0, n.mode = Ri; case Ri: for (; n.have < n.nlen + n.ndist;) { for (; g = n.lencode[l & (1 << n.lenbits) - 1], _ = g >>> 24, v = g >>> 16 & 255, y = g & 65535, !(_ <= u);) { if (s === 0) break inf_leave; s--, l += r[a++] << u, u += 8 } if (y < 16) l >>>= _, u -= _, n.lens[n.have++] = y; else { if (y === 16) { for (D = _ + 2; u < D;) { if (s === 0) break inf_leave; s--, l += r[a++] << u, u += 8 } if (l >>>= _, u -= _, n.have === 0) { e.msg = `invalid bit length repeat`, n.mode = Yi; break } C = n.lens[n.have - 1], p = 3 + (l & 3), l >>>= 2, u -= 2 } else if (y === 17) { for (D = _ + 3; u < D;) { if (s === 0) break inf_leave; s--, l += r[a++] << u, u += 8 } l >>>= _, u -= _, C = 0, p = 3 + (l & 7), l >>>= 3, u -= 3 } else { for (D = _ + 7; u < D;) { if (s === 0) break inf_leave; s--, l += r[a++] << u, u += 8 } l >>>= _, u -= _, C = 0, p = 11 + (l & 127), l >>>= 7, u -= 7 } if (n.have + p > n.nlen + n.ndist) { e.msg = `invalid bit length repeat`, n.mode = Yi; break } for (; p--;)n.lens[n.have++] = C } } if (n.mode === Yi) break; if (n.lens[256] === 0) { e.msg = `invalid code -- missing end-of-block`, n.mode = Yi; break } if (n.lenbits = 9, E = { bits: n.lenbits }, w = ai(si, n.lens, 0, n.nlen, n.lencode, 0, n.work, E), n.lenbits = E.bits, w) { e.msg = `invalid literal/lengths set`, n.mode = Yi; break } if (n.distbits = 6, n.distcode = n.distdyn, E = { bits: n.distbits }, w = ai(ci, n.lens, n.nlen, n.ndist, n.distcode, 0, n.work, E), n.distbits = E.bits, w) { e.msg = `invalid distances set`, n.mode = Yi; break } if (n.mode = zi, t === di) break inf_leave; case zi: n.mode = Bi; case Bi: if (s >= 6 && c >= 258) { e.next_out = o, e.avail_out = c, e.next_in = a, e.avail_in = s, n.hold = l, n.bits = u, Jr(e, f), o = e.next_out, i = e.output, c = e.avail_out, a = e.next_in, r = e.input, s = e.avail_in, l = n.hold, u = n.bits, n.mode === ji && (n.back = -1); break } for (n.back = 0; g = n.lencode[l & (1 << n.lenbits) - 1], _ = g >>> 24, v = g >>> 16 & 255, y = g & 65535, !(_ <= u);) { if (s === 0) break inf_leave; s--, l += r[a++] << u, u += 8 } if (v && !(v & 240)) { for (b = _, x = v, S = y; g = n.lencode[S + ((l & (1 << b + x) - 1) >> b)], _ = g >>> 24, v = g >>> 16 & 255, y = g & 65535, !(b + _ <= u);) { if (s === 0) break inf_leave; s--, l += r[a++] << u, u += 8 } l >>>= b, u -= b, n.back += b } if (l >>>= _, u -= _, n.back += _, n.length = y, v === 0) { n.mode = Gi; break } if (v & 32) { n.back = -1, n.mode = ji; break } if (v & 64) { e.msg = `invalid literal/length code`, n.mode = Yi; break } n.extra = v & 15, n.mode = Vi; case Vi: if (n.extra) { for (D = n.extra; u < D;) { if (s === 0) break inf_leave; s--, l += r[a++] << u, u += 8 } n.length += l & (1 << n.extra) - 1, l >>>= n.extra, u -= n.extra, n.back += n.extra } n.was = n.length, n.mode = Hi; case Hi: for (; g = n.distcode[l & (1 << n.distbits) - 1], _ = g >>> 24, v = g >>> 16 & 255, y = g & 65535, !(_ <= u);) { if (s === 0) break inf_leave; s--, l += r[a++] << u, u += 8 } if (!(v & 240)) { for (b = _, x = v, S = y; g = n.distcode[S + ((l & (1 << b + x) - 1) >> b)], _ = g >>> 24, v = g >>> 16 & 255, y = g & 65535, !(b + _ <= u);) { if (s === 0) break inf_leave; s--, l += r[a++] << u, u += 8 } l >>>= b, u -= b, n.back += b } if (l >>>= _, u -= _, n.back += _, v & 64) { e.msg = `invalid distance code`, n.mode = Yi; break } n.offset = y, n.extra = v & 15, n.mode = Ui; case Ui: if (n.extra) { for (D = n.extra; u < D;) { if (s === 0) break inf_leave; s--, l += r[a++] << u, u += 8 } n.offset += l & (1 << n.extra) - 1, l >>>= n.extra, u -= n.extra, n.back += n.extra } if (n.offset > n.dmax) { e.msg = `invalid distance too far back`, n.mode = Yi; break } n.mode = Wi; case Wi: if (c === 0) break inf_leave; if (p = f - c, n.offset > p) { if (p = n.offset - p, p > n.whave && n.sane) { e.msg = `invalid distance too far back`, n.mode = Yi; break } p > n.wnext ? (p -= n.wnext, m = n.wsize - p) : m = n.wnext - p, p > n.length && (p = n.length), h = n.window } else h = i, m = o - n.offset, p = n.length; p > c && (p = c), c -= p, n.length -= p; do i[o++] = h[m++]; while (--p); n.length === 0 && (n.mode = Bi); break; case Gi: if (c === 0) break inf_leave; i[o++] = n.length, c--, n.mode = Bi; break; case Ki: if (n.wrap) { for (; u < 32;) { if (s === 0) break inf_leave; s--, l |= r[a++] << u, u += 8 } if (f -= c, e.total_out += f, n.total += f, n.wrap & 4 && f && (e.adler = n.check = n.flags ? Zt(n.check, i, f, o - f) : Yt(n.check, i, f, o - f)), f = c, n.wrap & 4 && (n.flags ? l : ta(l)) !== n.check) { e.msg = `incorrect data check`, n.mode = Yi; break } l = 0, u = 0 } n.mode = qi; case qi: if (n.wrap && n.flags) { for (; u < 32;) { if (s === 0) break inf_leave; s--, l += r[a++] << u, u += 8 } if (n.wrap & 4 && l !== (n.total & 4294967295)) { e.msg = `incorrect length check`, n.mode = Yi; break } l = 0, u = 0 } n.mode = Ji; case Ji: w = pi; break inf_leave; case Yi: w = gi; break inf_leave; case Xi: return _i; case Zi: default: return hi }return e.next_out = o, e.avail_out = c, e.next_in = a, e.avail_in = s, n.hold = l, n.bits = u, (n.wsize || f !== e.avail_out && n.mode < Yi && (n.mode < Ki || t !== li)) && pa(e, e.output, e.next_out, f - e.avail_out), d -= e.avail_in, f -= e.avail_out, e.total_in += d, e.total_out += f, n.total += f, n.wrap & 4 && f && (e.adler = n.check = n.flags ? Zt(n.check, i, f, e.next_out - f) : Yt(n.check, i, f, e.next_out - f)), e.data_type = n.bits + (n.last ? 64 : 0) + (n.mode === ji ? 128 : 0) + (n.mode === zi || n.mode === Pi ? 256 : 0), (d === 0 && f === 0 || t === li) && w === fi && (w = vi), w }, inflateEnd: e => { if (ra(e)) return hi; let t = e.state; return t.window &&= null, e.state = null, fi }, inflateGetHeader: (e, t) => { if (ra(e)) return hi; let n = e.state; return n.wrap & 2 ? (n.head = t, t.done = !1, fi) : hi }, inflateSetDictionary: (e, t) => { let n = t.length, r, i, a; return ra(e) || (r = e.state, r.wrap !== 0 && r.mode !== Ai) ? hi : r.mode === Ai && (i = 1, i = Yt(i, t, n, 0), i !== r.check) ? gi : (a = pa(e, t, n, n), a ? (r.mode = Xi, _i) : (r.havedict = 1, fi)) }, inflateInfo: `pako inflate (from Nodeca project)` }; function ha() { this.text = 0, this.time = 0, this.xflags = 0, this.os = 0, this.extra = null, this.extra_len = 0, this.name = ``, this.comment = ``, this.hcrc = 0, this.done = !1 } var ga = ha, _a = Object.prototype.toString, { Z_NO_FLUSH: va, Z_FINISH: ya, Z_OK: ba, Z_STREAM_END: xa, Z_NEED_DICT: Sa, Z_STREAM_ERROR: Ca, Z_DATA_ERROR: wa, Z_MEM_ERROR: Ta } = $t; function Ea(e) { this.options = Cr.assign({ chunkSize: 1024 * 64, windowBits: 15, to: `` }, e || {}); let t = this.options; t.raw && t.windowBits >= 0 && t.windowBits < 16 && (t.windowBits = -t.windowBits, t.windowBits === 0 && (t.windowBits = -15)), t.windowBits >= 0 && t.windowBits < 16 && !(e && e.windowBits) && (t.windowBits += 32), t.windowBits > 15 && t.windowBits < 48 && (t.windowBits & 15 || (t.windowBits |= 15)), this.err = 0, this.msg = ``, this.ended = !1, this.chunks = [], this.strm = new Ar, this.strm.avail_out = 0; let n = ma.inflateInit2(this.strm, t.windowBits); if (n !== ba || (this.header = new ga, ma.inflateGetHeader(this.strm, this.header), t.dictionary && (typeof t.dictionary == `string` ? t.dictionary = Or.string2buf(t.dictionary) : _a.call(t.dictionary) === `[object ArrayBuffer]` && (t.dictionary = new Uint8Array(t.dictionary)), t.raw && (n = ma.inflateSetDictionary(this.strm, t.dictionary), n !== ba)))) throw Error(Qt[n]) } Ea.prototype.push = function (e, t) { let n = this.strm, r = this.options.chunkSize, i = this.options.dictionary, a, o, s; if (this.ended) return !1; for (o = t === ~~t ? t : t === !0 ? ya : va, _a.call(e) === `[object ArrayBuffer]` ? n.input = new Uint8Array(e) : n.input = e, n.next_in = 0, n.avail_in = n.input.length; ;) { for (n.avail_out === 0 && (n.output = new Uint8Array(r), n.next_out = 0, n.avail_out = r), a = ma.inflate(n, o), a === Sa && i && (a = ma.inflateSetDictionary(n, i), a === ba ? a = ma.inflate(n, o) : a === wa && (a = Sa)); n.avail_in > 0 && a === xa && n.state.wrap > 0 && e[n.next_in] !== 0;)ma.inflateReset(n), a = ma.inflate(n, o); switch (a) { case Ca: case wa: case Sa: case Ta: return this.onEnd(a), this.ended = !0, !1 }if (s = n.avail_out, n.next_out && (n.avail_out === 0 || a === xa)) if (this.options.to === `string`) { let e = Or.utf8border(n.output, n.next_out), t = n.next_out - e, i = Or.buf2string(n.output, e); n.next_out = t, n.avail_out = r - t, t && n.output.set(n.output.subarray(e, e + t), 0), this.onData(i) } else this.onData(n.output.length === n.next_out ? n.output : n.output.subarray(0, n.next_out)); if (!(a === ba && s === 0)) { if (a === xa) return a = ma.inflateEnd(this.strm), this.onEnd(a), this.ended = !0, !0; if (n.avail_in === 0) break } } return !0 }, Ea.prototype.onData = function (e) { this.chunks.push(e) }, Ea.prototype.onEnd = function (e) { e === ba && (this.options.to === `string` ? this.result = this.chunks.join(``) : this.result = Cr.flattenChunks(this.chunks)), this.chunks = [], this.err = e, this.msg = this.strm.msg }; function Da(e, t) { let n = new Ea(t); if (n.push(e), n.err) throw n.msg || Qt[n.err]; return n.result } function Oa(e, t) { return t ||= {}, t.raw = !0, Da(e, t) } var ka = { Inflate: Ea, inflate: Da, inflateRaw: Oa, ungzip: Da, constants: $t }, { Deflate: Aa, deflate: ja, deflateRaw: Ma, gzip: Na } = Gr, { Inflate: Pa, inflate: Fa, inflateRaw: Ia, ungzip: La } = ka, Ra = Pa, za = Fa, Ba = []; for (let e = 0; e < 256; e++) { let t = e; for (let e = 0; e < 8; e++)t & 1 ? t = 3988292384 ^ t >>> 1 : t >>>= 1; Ba[e] = t } var Va = 4294967295; function Ha(e, t, n) { let r = e; for (let e = 0; e < n; e++)r = Ba[(r ^ t[e]) & 255] ^ r >>> 8; return r } function Ua(e, t) { return (Ha(Va, e, t) ^ Va) >>> 0 } function Wa(e, t, n) { let r = e.readUint32(), i = Ua(new Uint8Array(e.buffer, e.byteOffset + e.offset - t - 4, t), t); if (i !== r) throw Error(`CRC mismatch for chunk ${n}. Expected ${r}, found ${i}`) } function Ga(e, t, n) { for (let r = 0; r < n; r++)t[r] = e[r] } function Ka(e, t, n, r) { let i = 0; for (; i < r; i++)t[i] = e[i]; for (; i < n; i++)t[i] = e[i] + t[i - r] & 255 } function qa(e, t, n, r) { let i = 0; if (n.length === 0) for (; i < r; i++)t[i] = e[i]; else for (; i < r; i++)t[i] = e[i] + n[i] & 255 } function Ja(e, t, n, r, i) { let a = 0; if (n.length === 0) { for (; a < i; a++)t[a] = e[a]; for (; a < r; a++)t[a] = e[a] + (t[a - i] >> 1) & 255 } else { for (; a < i; a++)t[a] = e[a] + (n[a] >> 1) & 255; for (; a < r; a++)t[a] = e[a] + (t[a - i] + n[a] >> 1) & 255 } } function Ya(e, t, n, r, i) { let a = 0; if (n.length === 0) { for (; a < i; a++)t[a] = e[a]; for (; a < r; a++)t[a] = e[a] + t[a - i] & 255 } else { for (; a < i; a++)t[a] = e[a] + n[a] & 255; for (; a < r; a++)t[a] = e[a] + Xa(t[a - i], n[a], n[a - i]) & 255 } } function Xa(e, t, n) { let r = e + t - n, i = Math.abs(r - e), a = Math.abs(r - t), o = Math.abs(r - n); return i <= a && i <= o ? e : a <= o ? t : n } function Za(e, t, n, r, i, a) { switch (e) { case 0: Ga(t, n, i); break; case 1: Ka(t, n, i, a); break; case 2: qa(t, n, r, i); break; case 3: Ja(t, n, r, i, a); break; case 4: Ya(t, n, r, i, a); break; default: throw Error(`Unsupported filter: ${e}`) } } var Qa = new Uint16Array([255]), $a = new Uint8Array(Qa.buffer)[0] === 255; function eo(e) { let { data: t, width: n, height: r, channels: i, depth: a } = e, o = [{ x: 0, y: 0, xStep: 8, yStep: 8 }, { x: 4, y: 0, xStep: 8, yStep: 8 }, { x: 0, y: 4, xStep: 4, yStep: 8 }, { x: 2, y: 0, xStep: 4, yStep: 4 }, { x: 0, y: 2, xStep: 2, yStep: 4 }, { x: 1, y: 0, xStep: 2, yStep: 2 }, { x: 0, y: 1, xStep: 1, yStep: 2 }], s = Math.ceil(a / 8) * i, c = new Uint8Array(r * n * s), l = 0; for (let e = 0; e < 7; e++) { let i = o[e], a = Math.ceil((n - i.x) / i.xStep), u = Math.ceil((r - i.y) / i.yStep); if (a <= 0 || u <= 0) continue; let d = a * s, f = new Uint8Array(d); for (let e = 0; e < u; e++) { let o = t[l++], u = t.subarray(l, l + d); l += d; let p = new Uint8Array(d); Za(o, u, p, f, d, s), f.set(p); for (let t = 0; t < a; t++) { let a = i.x + t * i.xStep, o = i.y + e * i.yStep; if (!(a >= n || o >= r)) for (let e = 0; e < s; e++)c[(o * n + a) * s + e] = p[t * s + e] } } } if (a === 16) { let e = new Uint16Array(c.buffer); if ($a) for (let t = 0; t < e.length; t++)e[t] = to(e[t]); return e } else return c } function to(e) { return (e & 255) << 8 | e >> 8 & 255 } var no = new Uint16Array([255]), ro = new Uint8Array(no.buffer)[0] === 255, io = new Uint8Array; function ao(e) { let { data: t, width: n, height: r, channels: i, depth: a } = e, o = Math.ceil(a / 8) * i, s = Math.ceil(a / 8 * i * n), c = new Uint8Array(r * s), l = io, u = 0, d, f; for (let e = 0; e < r; e++) { switch (d = t.subarray(u + 1, u + 1 + s), f = c.subarray(e * s, (e + 1) * s), t[u]) { case 0: Ga(d, f, s); break; case 1: Ka(d, f, s, o); break; case 2: qa(d, f, l, s); break; case 3: Ja(d, f, l, s, o); break; case 4: Ya(d, f, l, s, o); break; default: throw Error(`Unsupported filter: ${t[u]}`) }l = f, u += s + 1 } if (a === 16) { let e = new Uint16Array(c.buffer); if (ro) for (let t = 0; t < e.length; t++)e[t] = oo(e[t]); return e } else return c } function oo(e) { return (e & 255) << 8 | e >> 8 & 255 } var so = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10); function co(e) { if (!lo(e.readBytes(so.length))) throw Error(`wrong PNG signature`) } function lo(e) { if (e.length < so.length) return !1; for (let t = 0; t < so.length; t++)if (e[t] !== so[t]) return !1; return !0 } var uo = `tEXt`, fo = 0, po = new TextDecoder(`latin1`); function mo(e) { if (go(e), e.length === 0 || e.length > 79) throw Error(`keyword length must be between 1 and 79`) } var ho = /^[\u0000-\u00FF]*$/; function go(e) { if (!ho.test(e)) throw Error(`invalid latin1 text`) } function _o(e, t, n) { let r = vo(t); e[r] = yo(t, n - r.length - 1) } function vo(e) { for (e.mark(); e.readByte() !== fo;); let t = e.offset; e.reset(); let n = po.decode(e.readBytes(t - e.offset - 1)); return e.skip(1), mo(n), n } function yo(e, t) { return po.decode(e.readBytes(t)) } var bo = { UNKNOWN: -1, GREYSCALE: 0, TRUECOLOUR: 2, INDEXED_COLOUR: 3, GREYSCALE_ALPHA: 4, TRUECOLOUR_ALPHA: 6 }, xo = { UNKNOWN: -1, DEFLATE: 0 }, So = { UNKNOWN: -1, ADAPTIVE: 0 }, Co = { UNKNOWN: -1, NO_INTERLACE: 0, ADAM7: 1 }, wo = { NONE: 0, BACKGROUND: 1, PREVIOUS: 2 }, To = { SOURCE: 0, OVER: 1 }, Eo = class extends Be { _checkCrc; _inflator; _png; _apng; _end; _hasPalette; _palette; _hasTransparency; _transparency; _compressionMethod; _filterMethod; _interlaceMethod; _colorType; _isAnimated; _numberOfFrames; _numberOfPlays; _frames; _writingDataChunks; constructor(e, t = {}) { super(e); let { checkCrc: n = !1 } = t; this._checkCrc = n, this._inflator = new Ra, this._png = { width: -1, height: -1, channels: -1, data: new Uint8Array, depth: 1, text: {} }, this._apng = { width: -1, height: -1, channels: -1, depth: 1, numberOfFrames: 1, numberOfPlays: 0, text: {}, frames: [] }, this._end = !1, this._hasPalette = !1, this._palette = [], this._hasTransparency = !1, this._transparency = new Uint16Array, this._compressionMethod = xo.UNKNOWN, this._filterMethod = So.UNKNOWN, this._interlaceMethod = Co.UNKNOWN, this._colorType = bo.UNKNOWN, this._isAnimated = !1, this._numberOfFrames = 1, this._numberOfPlays = 0, this._frames = [], this._writingDataChunks = !1, this.setBigEndian() } decode() { for (co(this); !this._end;) { let e = this.readUint32(), t = this.readChars(4); this.decodeChunk(e, t) } return this.decodeImage(), this._png } decodeApng() { for (co(this); !this._end;) { let e = this.readUint32(), t = this.readChars(4); this.decodeApngChunk(e, t) } return this.decodeApngImage(), this._apng } decodeChunk(e, t) { let n = this.offset; switch (t) { case `IHDR`: this.decodeIHDR(); break; case `PLTE`: this.decodePLTE(e); break; case `IDAT`: this.decodeIDAT(e); break; case `IEND`: this._end = !0; break; case `tRNS`: this.decodetRNS(e); break; case `iCCP`: this.decodeiCCP(e); break; case uo: _o(this._png.text, this, e); break; case `pHYs`: this.decodepHYs(); break; default: this.skip(e); break }if (this.offset - n !== e) throw Error(`Length mismatch while decoding chunk ${t}`); this._checkCrc ? Wa(this, e + 4, t) : this.skip(4) } decodeApngChunk(e, t) { let n = this.offset; switch (t !== `fdAT` && t !== `IDAT` && this._writingDataChunks && this.pushDataToFrame(), t) { case `acTL`: this.decodeACTL(); break; case `fcTL`: this.decodeFCTL(); break; case `fdAT`: this.decodeFDAT(e); break; default: this.decodeChunk(e, t), this.offset = n + e; break }if (this.offset - n !== e) throw Error(`Length mismatch while decoding chunk ${t}`); this._checkCrc ? Wa(this, e + 4, t) : this.skip(4) } decodeIHDR() { let e = this._png; e.width = this.readUint32(), e.height = this.readUint32(), e.depth = Do(this.readUint8()); let t = this.readUint8(); this._colorType = t; let n; switch (t) { case bo.GREYSCALE: n = 1; break; case bo.TRUECOLOUR: n = 3; break; case bo.INDEXED_COLOUR: n = 1; break; case bo.GREYSCALE_ALPHA: n = 2; break; case bo.TRUECOLOUR_ALPHA: n = 4; break; case bo.UNKNOWN: default: throw Error(`Unknown color type: ${t}`) }if (this._png.channels = n, this._compressionMethod = this.readUint8(), this._compressionMethod !== xo.DEFLATE) throw Error(`Unsupported compression method: ${this._compressionMethod}`); this._filterMethod = this.readUint8(), this._interlaceMethod = this.readUint8() } decodeACTL() { this._numberOfFrames = this.readUint32(), this._numberOfPlays = this.readUint32(), this._isAnimated = !0 } decodeFCTL() { let e = { sequenceNumber: this.readUint32(), width: this.readUint32(), height: this.readUint32(), xOffset: this.readUint32(), yOffset: this.readUint32(), delayNumber: this.readUint16(), delayDenominator: this.readUint16(), disposeOp: this.readUint8(), blendOp: this.readUint8(), data: new Uint8Array }; this._frames.push(e) } decodePLTE(e) { if (e % 3 != 0) throw RangeError(`PLTE field length must be a multiple of 3. Got ${e}`); let t = e / 3; this._hasPalette = !0; let n = []; this._palette = n; for (let e = 0; e < t; e++)n.push([this.readUint8(), this.readUint8(), this.readUint8()]) } decodeIDAT(e) { this._writingDataChunks = !0; let t = e, n = this.offset + this.byteOffset; if (this._inflator.push(new Uint8Array(this.buffer, n, t)), this._inflator.err) throw Error(`Error while decompressing the data: ${this._inflator.err}`); this.skip(e) } decodeFDAT(e) { this._writingDataChunks = !0; let t = e, n = this.offset + this.byteOffset; if (n += 4, t -= 4, this._inflator.push(new Uint8Array(this.buffer, n, t)), this._inflator.err) throw Error(`Error while decompressing the data: ${this._inflator.err}`); this.skip(e) } decodetRNS(e) { switch (this._colorType) { case bo.GREYSCALE: case bo.TRUECOLOUR: if (e % 2 != 0) throw RangeError(`tRNS chunk length must be a multiple of 2. Got ${e}`); if (e / 2 > this._png.width * this._png.height) throw Error(`tRNS chunk contains more alpha values than there are pixels (${e / 2} vs ${this._png.width * this._png.height})`); this._hasTransparency = !0, this._transparency = new Uint16Array(e / 2); for (let t = 0; t < e / 2; t++)this._transparency[t] = this.readUint16(); break; case bo.INDEXED_COLOUR: { if (e > this._palette.length) throw Error(`tRNS chunk contains more alpha values than there are palette colors (${e} vs ${this._palette.length})`); let t = 0; for (; t < e; t++) { let e = this.readByte(); this._palette[t].push(e) } for (; t < this._palette.length; t++)this._palette[t].push(255); break } case bo.UNKNOWN: case bo.GREYSCALE_ALPHA: case bo.TRUECOLOUR_ALPHA: default: throw Error(`tRNS chunk is not supported for color type ${this._colorType}`) } } decodeiCCP(e) { let t = vo(this), n = this.readUint8(); if (n !== xo.DEFLATE) throw Error(`Unsupported iCCP compression method: ${n}`); let r = this.readBytes(e - t.length - 2); this._png.iccEmbeddedProfile = { name: t, profile: za(r) } } decodepHYs() { let e = this.readUint32(), t = this.readUint32(), n = this.readByte(); this._png.resolution = { x: e, y: t, unit: n } } decodeApngImage() { this._apng.width = this._png.width, this._apng.height = this._png.height, this._apng.channels = this._png.channels, this._apng.depth = this._png.depth, this._apng.numberOfFrames = this._numberOfFrames, this._apng.numberOfPlays = this._numberOfPlays, this._apng.text = this._png.text, this._apng.resolution = this._png.resolution; for (let e = 0; e < this._numberOfFrames; e++) { let t = { sequenceNumber: this._frames[e].sequenceNumber, delayNumber: this._frames[e].delayNumber, delayDenominator: this._frames[e].delayDenominator, data: this._apng.depth === 8 ? new Uint8Array(this._apng.width * this._apng.height * this._apng.channels) : new Uint16Array(this._apng.width * this._apng.height * this._apng.channels) }, n = this._frames.at(e); if (n) { if (n.data = ao({ data: n.data, width: n.width, height: n.height, channels: this._apng.channels, depth: this._apng.depth }), this._hasPalette && (this._apng.palette = this._palette), this._hasTransparency && (this._apng.transparency = this._transparency), e === 0 || n.xOffset === 0 && n.yOffset === 0 && n.width === this._png.width && n.height === this._png.height) t.data = n.data; else { let r = this._apng.frames.at(e - 1); this.disposeFrame(n, r, t), this.addFrameDataToCanvas(t, n) } this._apng.frames.push(t) } } return this._apng } disposeFrame(e, t, n) { switch (e.disposeOp) { case wo.NONE: break; case wo.BACKGROUND: for (let t = 0; t < this._png.height; t++)for (let r = 0; r < this._png.width; r++) { let i = (t * e.width + r) * this._png.channels; for (let e = 0; e < this._png.channels; e++)n.data[i + e] = 0 } break; case wo.PREVIOUS: n.data.set(t.data); break; default: throw Error(`Unknown disposeOp`) } } addFrameDataToCanvas(e, t) { let n = 1 << this._png.depth, r = (e, n) => ({ index: ((e + t.yOffset) * this._png.width + t.xOffset + n) * this._png.channels, frameIndex: (e * t.width + n) * this._png.channels }); switch (t.blendOp) { case To.SOURCE: for (let n = 0; n < t.height; n++)for (let i = 0; i < t.width; i++) { let { index: a, frameIndex: o } = r(n, i); for (let n = 0; n < this._png.channels; n++)e.data[a + n] = t.data[o + n] } break; case To.OVER: for (let i = 0; i < t.height; i++)for (let a = 0; a < t.width; a++) { let { index: o, frameIndex: s } = r(i, a); for (let r = 0; r < this._png.channels; r++) { let i = t.data[s + this._png.channels - 1] / n, a = r % (this._png.channels - 1) == 0 ? 1 : t.data[s + r], c = Math.floor(i * a + (1 - i) * e.data[o + r]); e.data[o + r] += c } } break; default: throw Error(`Unknown blendOp`) } } decodeImage() { if (this._inflator.err) throw Error(`Error while decompressing the data: ${this._inflator.err}`); let e = this._isAnimated ? (this._frames?.at(0)).data : this._inflator.result; if (this._filterMethod !== So.ADAPTIVE) throw Error(`Filter method ${this._filterMethod} not supported`); if (this._interlaceMethod === Co.NO_INTERLACE) this._png.data = ao({ data: e, width: this._png.width, height: this._png.height, channels: this._png.channels, depth: this._png.depth }); else if (this._interlaceMethod === Co.ADAM7) this._png.data = eo({ data: e, width: this._png.width, height: this._png.height, channels: this._png.channels, depth: this._png.depth }); else throw Error(`Interlace method ${this._interlaceMethod} not supported`); this._hasPalette && (this._png.palette = this._palette), this._hasTransparency && (this._png.transparency = this._transparency) } pushDataToFrame() { let e = this._inflator.result, t = this._frames.at(-1); t ? t.data = e : this._frames.push({ sequenceNumber: 0, width: this._png.width, height: this._png.height, xOffset: 0, yOffset: 0, delayNumber: 0, delayDenominator: 0, disposeOp: wo.NONE, blendOp: To.SOURCE, data: e }), this._inflator = new Ra, this._writingDataChunks = !1 } }; function Do(e) { if (e !== 1 && e !== 2 && e !== 4 && e !== 8 && e !== 16) throw Error(`invalid bit depth: ${e}`); return e } var Oo; (function (e) { e[e.UNKNOWN = 0] = `UNKNOWN`, e[e.METRE = 1] = `METRE` })(Oo ||= {}); function ko(e, t) { return new Eo(e, t).decode() } var Ao = `modulepreload`, jo = function (e) { return `/` + e }, Mo = {}, No = function (e, t, n) { let r = Promise.resolve(); if (t && t.length > 0) { let e = document.getElementsByTagName(`link`), i = document.querySelector(`meta[property=csp-nonce]`), a = i?.nonce || i?.getAttribute(`nonce`); function o(e) { return Promise.all(e.map(e => Promise.resolve(e).then(e => ({ status: `fulfilled`, value: e }), e => ({ status: `rejected`, reason: e })))) } r = o(t.map(t => { if (t = jo(t, n), t in Mo) return; Mo[t] = !0; let r = t.endsWith(`.css`), i = r ? `[rel="stylesheet"]` : ``; if (n) for (let n = e.length - 1; n >= 0; n--) { let i = e[n]; if (i.href === t && (!r || i.rel === `stylesheet`)) return } else if (document.querySelector(`link[href="${t}"]${i}`)) return; let o = document.createElement(`link`); if (o.rel = r ? `stylesheet` : Ao, r || (o.as = `script`), o.crossOrigin = ``, o.href = t, a && o.setAttribute(`nonce`, a), document.head.appendChild(o), r) return new Promise((e, n) => { o.addEventListener(`load`, e), o.addEventListener(`error`, () => n(Error(`Unable to preload CSS for ${t}`))) }) })) } function i(e) { let t = new Event(`vite:preloadError`, { cancelable: !0 }); if (t.payload = e, window.dispatchEvent(t), !t.defaultPrevented) throw e } return r.then(t => { for (let e of t || []) e.status === `rejected` && i(e.reason); return e().catch(i) }) }, X = function () { return typeof window < `u` ? window : typeof global < `u` ? global : typeof self < `u` ? self : this }(); function Po() { X.console && typeof X.console.log == `function` && X.console.log.apply(X.console, arguments) } var Fo = { log: Po, warn: function (e) { X.console && (typeof X.console.warn == `function` ? X.console.warn.apply(X.console, arguments) : Po.call(null, arguments)) }, error: function (e) { X.console && (typeof X.console.error == `function` ? X.console.error.apply(X.console, arguments) : Po(e)) } }; function Io(e, t, n) { var r = new XMLHttpRequest; r.open(`GET`, e), r.responseType = `blob`, r.onload = function () { zo(r.response, t, n) }, r.onerror = function () { Fo.error(`could not download file`) }, r.send() } function Lo(e) { var t = new XMLHttpRequest; t.open(`HEAD`, e, !1); try { t.send() } catch { } return t.status >= 200 && t.status <= 299 } function Ro(e) { try { e.dispatchEvent(new MouseEvent(`click`)) } catch { var t = document.createEvent(`MouseEvents`); t.initMouseEvent(`click`, !0, !0, window, 0, 0, 0, 80, 20, !1, !1, !1, !1, 0, null), e.dispatchEvent(t) } } var zo = X.saveAs || ((typeof window > `u` ? `undefined` : L(window)) !== `object` || window !== X ? function () { } : typeof HTMLAnchorElement < `u` && `download` in HTMLAnchorElement.prototype ? function (e, t, n) { var r = X.URL || X.webkitURL, i = document.createElement(`a`); t = t || e.name || `download`, i.download = t, i.rel = `noopener`, typeof e == `string` ? (i.href = e, i.origin === location.origin ? Ro(i) : Lo(i.href) ? Io(e, t, n) : Ro(i, i.target = `_blank`)) : (i.href = r.createObjectURL(e), setTimeout(function () { r.revokeObjectURL(i.href) }, 4e4), setTimeout(function () { Ro(i) }, 0)) } : `msSaveOrOpenBlob` in navigator ? function (e, t, n) { if (t = t || e.name || `download`, typeof e == `string`) if (Lo(e)) Io(e, t, n); else { var r = document.createElement(`a`); r.href = e, r.target = `_blank`, setTimeout(function () { Ro(r) }) } else navigator.msSaveOrOpenBlob(function (e, t) { return t === void 0 ? t = { autoBom: !1 } : L(t) !== `object` && (Fo.warn(`Deprecated: Expected third argument to be a object`), t = { autoBom: !t }), t.autoBom && /^\s*(?:text\/\S*|application\/xml|\S*\/\S*\+xml)\s*;.*charset\s*=\s*utf-8/i.test(e.type) ? new Blob([`﻿`, e], { type: e.type }) : e }(e, n), t) } : function (e, t, n, r) { if ((r ||= open(``, `_blank`)) && (r.document.title = r.document.body.innerText = `downloading...`), typeof e == `string`) return Io(e, t, n); var i = e.type === `application/octet-stream`, a = /constructor/i.test(X.HTMLElement) || X.safari, o = /CriOS\/[\d]+/.test(navigator.userAgent); if ((o || i && a) && (typeof FileReader > `u` ? `undefined` : L(FileReader)) === `object`) { var s = new FileReader; s.onloadend = function () { var e = s.result; e = o ? e : e.replace(/^data:[^;]*;/, `data:attachment/file;`), r ? r.location.href = e : location = e, r = null }, s.readAsDataURL(e) } else { var c = X.URL || X.webkitURL, l = c.createObjectURL(e); r ? r.location = l : location.href = l, r = null, setTimeout(function () { c.revokeObjectURL(l) }, 4e4) } }); function Bo(e) { var t; e ||= ``, this.ok = !1, e.charAt(0) == `#` && (e = e.substr(1, 6)), e = { aliceblue: `f0f8ff`, antiquewhite: `faebd7`, aqua: `00ffff`, aquamarine: `7fffd4`, azure: `f0ffff`, beige: `f5f5dc`, bisque: `ffe4c4`, black: `000000`, blanchedalmond: `ffebcd`, blue: `0000ff`, blueviolet: `8a2be2`, brown: `a52a2a`, burlywood: `deb887`, cadetblue: `5f9ea0`, chartreuse: `7fff00`, chocolate: `d2691e`, coral: `ff7f50`, cornflowerblue: `6495ed`, cornsilk: `fff8dc`, crimson: `dc143c`, cyan: `00ffff`, darkblue: `00008b`, darkcyan: `008b8b`, darkgoldenrod: `b8860b`, darkgray: `a9a9a9`, darkgreen: `006400`, darkkhaki: `bdb76b`, darkmagenta: `8b008b`, darkolivegreen: `556b2f`, darkorange: `ff8c00`, darkorchid: `9932cc`, darkred: `8b0000`, darksalmon: `e9967a`, darkseagreen: `8fbc8f`, darkslateblue: `483d8b`, darkslategray: `2f4f4f`, darkturquoise: `00ced1`, darkviolet: `9400d3`, deeppink: `ff1493`, deepskyblue: `00bfff`, dimgray: `696969`, dodgerblue: `1e90ff`, feldspar: `d19275`, firebrick: `b22222`, floralwhite: `fffaf0`, forestgreen: `228b22`, fuchsia: `ff00ff`, gainsboro: `dcdcdc`, ghostwhite: `f8f8ff`, gold: `ffd700`, goldenrod: `daa520`, gray: `808080`, green: `008000`, greenyellow: `adff2f`, honeydew: `f0fff0`, hotpink: `ff69b4`, indianred: `cd5c5c`, indigo: `4b0082`, ivory: `fffff0`, khaki: `f0e68c`, lavender: `e6e6fa`, lavenderblush: `fff0f5`, lawngreen: `7cfc00`, lemonchiffon: `fffacd`, lightblue: `add8e6`, lightcoral: `f08080`, lightcyan: `e0ffff`, lightgoldenrodyellow: `fafad2`, lightgrey: `d3d3d3`, lightgreen: `90ee90`, lightpink: `ffb6c1`, lightsalmon: `ffa07a`, lightseagreen: `20b2aa`, lightskyblue: `87cefa`, lightslateblue: `8470ff`, lightslategray: `778899`, lightsteelblue: `b0c4de`, lightyellow: `ffffe0`, lime: `00ff00`, limegreen: `32cd32`, linen: `faf0e6`, magenta: `ff00ff`, maroon: `800000`, mediumaquamarine: `66cdaa`, mediumblue: `0000cd`, mediumorchid: `ba55d3`, mediumpurple: `9370d8`, mediumseagreen: `3cb371`, mediumslateblue: `7b68ee`, mediumspringgreen: `00fa9a`, mediumturquoise: `48d1cc`, mediumvioletred: `c71585`, midnightblue: `191970`, mintcream: `f5fffa`, mistyrose: `ffe4e1`, moccasin: `ffe4b5`, navajowhite: `ffdead`, navy: `000080`, oldlace: `fdf5e6`, olive: `808000`, olivedrab: `6b8e23`, orange: `ffa500`, orangered: `ff4500`, orchid: `da70d6`, palegoldenrod: `eee8aa`, palegreen: `98fb98`, paleturquoise: `afeeee`, palevioletred: `d87093`, papayawhip: `ffefd5`, peachpuff: `ffdab9`, peru: `cd853f`, pink: `ffc0cb`, plum: `dda0dd`, powderblue: `b0e0e6`, purple: `800080`, red: `ff0000`, rosybrown: `bc8f8f`, royalblue: `4169e1`, saddlebrown: `8b4513`, salmon: `fa8072`, sandybrown: `f4a460`, seagreen: `2e8b57`, seashell: `fff5ee`, sienna: `a0522d`, silver: `c0c0c0`, skyblue: `87ceeb`, slateblue: `6a5acd`, slategray: `708090`, snow: `fffafa`, springgreen: `00ff7f`, steelblue: `4682b4`, tan: `d2b48c`, teal: `008080`, thistle: `d8bfd8`, tomato: `ff6347`, turquoise: `40e0d0`, violet: `ee82ee`, violetred: `d02090`, wheat: `f5deb3`, white: `ffffff`, whitesmoke: `f5f5f5`, yellow: `ffff00`, yellowgreen: `9acd32` }[e = (e = e.replace(/ /g, ``)).toLowerCase()] || e; for (var n = [{ re: /^rgb\((\d{1,3}),\s*(\d{1,3}),\s*(\d{1,3})\)$/, example: [`rgb(123, 234, 45)`, `rgb(255,234,245)`], process: function (e) { return [parseInt(e[1]), parseInt(e[2]), parseInt(e[3])] } }, { re: /^(\w{2})(\w{2})(\w{2})$/, example: [`#00ff00`, `336699`], process: function (e) { return [parseInt(e[1], 16), parseInt(e[2], 16), parseInt(e[3], 16)] } }, { re: /^(\w{1})(\w{1})(\w{1})$/, example: [`#fb0`, `f0f`], process: function (e) { return [parseInt(e[1] + e[1], 16), parseInt(e[2] + e[2], 16), parseInt(e[3] + e[3], 16)] } }], r = 0; r < n.length; r++) { var i = n[r].re, a = n[r].process, o = i.exec(e); o && (t = a(o), this.r = t[0], this.g = t[1], this.b = t[2], this.ok = !0) } this.r = this.r < 0 || isNaN(this.r) ? 0 : this.r > 255 ? 255 : this.r, this.g = this.g < 0 || isNaN(this.g) ? 0 : this.g > 255 ? 255 : this.g, this.b = this.b < 0 || isNaN(this.b) ? 0 : this.b > 255 ? 255 : this.b, this.toRGB = function () { return `rgb(` + this.r + `, ` + this.g + `, ` + this.b + `)` }, this.toHex = function () { var e = this.r.toString(16), t = this.g.toString(16), n = this.b.toString(16); return e.length == 1 && (e = `0` + e), t.length == 1 && (t = `0` + t), n.length == 1 && (n = `0` + n), `#` + e + t + n } } var Vo = X.atob.bind(X), Ho = X.btoa.bind(X); function Uo(e, t) { var n = e[0], r = e[1], i = e[2], a = e[3]; n = Go(n, r, i, a, t[0], 7, -680876936), a = Go(a, n, r, i, t[1], 12, -389564586), i = Go(i, a, n, r, t[2], 17, 606105819), r = Go(r, i, a, n, t[3], 22, -1044525330), n = Go(n, r, i, a, t[4], 7, -176418897), a = Go(a, n, r, i, t[5], 12, 1200080426), i = Go(i, a, n, r, t[6], 17, -1473231341), r = Go(r, i, a, n, t[7], 22, -45705983), n = Go(n, r, i, a, t[8], 7, 1770035416), a = Go(a, n, r, i, t[9], 12, -1958414417), i = Go(i, a, n, r, t[10], 17, -42063), r = Go(r, i, a, n, t[11], 22, -1990404162), n = Go(n, r, i, a, t[12], 7, 1804603682), a = Go(a, n, r, i, t[13], 12, -40341101), i = Go(i, a, n, r, t[14], 17, -1502002290), n = Ko(n, r = Go(r, i, a, n, t[15], 22, 1236535329), i, a, t[1], 5, -165796510), a = Ko(a, n, r, i, t[6], 9, -1069501632), i = Ko(i, a, n, r, t[11], 14, 643717713), r = Ko(r, i, a, n, t[0], 20, -373897302), n = Ko(n, r, i, a, t[5], 5, -701558691), a = Ko(a, n, r, i, t[10], 9, 38016083), i = Ko(i, a, n, r, t[15], 14, -660478335), r = Ko(r, i, a, n, t[4], 20, -405537848), n = Ko(n, r, i, a, t[9], 5, 568446438), a = Ko(a, n, r, i, t[14], 9, -1019803690), i = Ko(i, a, n, r, t[3], 14, -187363961), r = Ko(r, i, a, n, t[8], 20, 1163531501), n = Ko(n, r, i, a, t[13], 5, -1444681467), a = Ko(a, n, r, i, t[2], 9, -51403784), i = Ko(i, a, n, r, t[7], 14, 1735328473), n = qo(n, r = Ko(r, i, a, n, t[12], 20, -1926607734), i, a, t[5], 4, -378558), a = qo(a, n, r, i, t[8], 11, -2022574463), i = qo(i, a, n, r, t[11], 16, 1839030562), r = qo(r, i, a, n, t[14], 23, -35309556), n = qo(n, r, i, a, t[1], 4, -1530992060), a = qo(a, n, r, i, t[4], 11, 1272893353), i = qo(i, a, n, r, t[7], 16, -155497632), r = qo(r, i, a, n, t[10], 23, -1094730640), n = qo(n, r, i, a, t[13], 4, 681279174), a = qo(a, n, r, i, t[0], 11, -358537222), i = qo(i, a, n, r, t[3], 16, -722521979), r = qo(r, i, a, n, t[6], 23, 76029189), n = qo(n, r, i, a, t[9], 4, -640364487), a = qo(a, n, r, i, t[12], 11, -421815835), i = qo(i, a, n, r, t[15], 16, 530742520), n = Jo(n, r = qo(r, i, a, n, t[2], 23, -995338651), i, a, t[0], 6, -198630844), a = Jo(a, n, r, i, t[7], 10, 1126891415), i = Jo(i, a, n, r, t[14], 15, -1416354905), r = Jo(r, i, a, n, t[5], 21, -57434055), n = Jo(n, r, i, a, t[12], 6, 1700485571), a = Jo(a, n, r, i, t[3], 10, -1894986606), i = Jo(i, a, n, r, t[10], 15, -1051523), r = Jo(r, i, a, n, t[1], 21, -2054922799), n = Jo(n, r, i, a, t[8], 6, 1873313359), a = Jo(a, n, r, i, t[15], 10, -30611744), i = Jo(i, a, n, r, t[6], 15, -1560198380), r = Jo(r, i, a, n, t[13], 21, 1309151649), n = Jo(n, r, i, a, t[4], 6, -145523070), a = Jo(a, n, r, i, t[11], 10, -1120210379), i = Jo(i, a, n, r, t[2], 15, 718787259), r = Jo(r, i, a, n, t[9], 21, -343485551), e[0] = ns(n, e[0]), e[1] = ns(r, e[1]), e[2] = ns(i, e[2]), e[3] = ns(a, e[3]) } function Wo(e, t, n, r, i, a) { return t = ns(ns(t, e), ns(r, a)), ns(t << i | t >>> 32 - i, n) } function Go(e, t, n, r, i, a, o) { return Wo(t & n | ~t & r, e, t, i, a, o) } function Ko(e, t, n, r, i, a, o) { return Wo(t & r | n & ~r, e, t, i, a, o) } function qo(e, t, n, r, i, a, o) { return Wo(t ^ n ^ r, e, t, i, a, o) } function Jo(e, t, n, r, i, a, o) { return Wo(n ^ (t | ~r), e, t, i, a, o) } function Yo(e) { var t, n = e.length, r = [1732584193, -271733879, -1732584194, 271733878]; for (t = 64; t <= e.length; t += 64)Uo(r, Xo(e.substring(t - 64, t))); e = e.substring(t - 64); var i = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; for (t = 0; t < e.length; t++)i[t >> 2] |= e.charCodeAt(t) << (t % 4 << 3); if (i[t >> 2] |= 128 << (t % 4 << 3), t > 55) for (Uo(r, i), t = 0; t < 16; t++)i[t] = 0; return i[14] = 8 * n, Uo(r, i), r } function Xo(e) { var t, n = []; for (t = 0; t < 64; t += 4)n[t >> 2] = e.charCodeAt(t) + (e.charCodeAt(t + 1) << 8) + (e.charCodeAt(t + 2) << 16) + (e.charCodeAt(t + 3) << 24); return n } var Zo = `0123456789abcdef`.split(``); function Qo(e) { for (var t = ``, n = 0; n < 4; n++)t += Zo[e >> 8 * n + 4 & 15] + Zo[e >> 8 * n & 15]; return t } function $o(e) { return String.fromCharCode(255 & e, (65280 & e) >> 8, (16711680 & e) >> 16, (4278190080 & e) >> 24) } function es(e) { return Yo(e).map($o).join(``) } var ts = function (e) { for (var t = 0; t < e.length; t++)e[t] = Qo(e[t]); return e.join(``) }(Yo(`hello`)) != `5d41402abc4b2a76b9719d911017c592`; function ns(e, t) { if (ts) { var n = (65535 & e) + (65535 & t); return (e >> 16) + (t >> 16) + (n >> 16) << 16 | 65535 & n } return e + t & 4294967295 } function rs(e, t) { var n, r, i, a; if (e !== n) { for (var o = (i = e, a = 1 + (256 / e.length | 0), Array(a + 1).join(i)), s = [], c = 0; c < 256; c++)s[c] = c; var l = 0; for (c = 0; c < 256; c++) { var u = s[c]; l = (l + u + o.charCodeAt(c)) % 256, s[c] = s[l], s[l] = u } n = e, r = s } else s = r; var d = t.length, f = 0, p = 0, m = ``; for (c = 0; c < d; c++)p = (p + (u = s[f = (f + 1) % 256])) % 256, s[f] = s[p], s[p] = u, o = s[(s[f] + s[p]) % 256], m += String.fromCharCode(t.charCodeAt(c) ^ o); return m } var is = { print: 4, modify: 8, copy: 16, "annot-forms": 32 }; function as(e, t, n, r) { this.v = 1, this.r = 2; var i = 192; e.forEach(function (e) { if (is.perm !== void 0) throw Error(`Invalid permission: ` + e); i += is[e] }), this.padding = `(¿N^NuAd\0NVÿú\b..\0¶Ðh>/\f©þdSiz`; var a = (t + this.padding).substr(0, 32), o = (n + this.padding).substr(0, 32); this.O = this.processOwnerPassword(a, o), this.P = -(1 + (255 ^ i)), this.encryptionKey = es(a + this.O + this.lsbFirstWord(this.P) + this.hexToBytes(r)).substr(0, 5), this.U = rs(this.encryptionKey, this.padding) } function os(e) { if (/[^\u0000-\u00ff]/.test(e)) throw Error(`Invalid PDF Name Object: ` + e + `, Only accept ASCII characters.`); for (var t = ``, n = e.length, r = 0; r < n; r++) { var i = e.charCodeAt(r); t += i < 33 || i === 35 || i === 37 || i === 40 || i === 41 || i === 47 || i === 60 || i === 62 || i === 91 || i === 93 || i === 123 || i === 125 || i > 126 ? `#` + (`0` + i.toString(16)).slice(-2) : e[r] } return t } function ss(e) { if (L(e) !== `object`) throw Error(`Invalid Context passed to initialize PubSub (jsPDF-module)`); var t = {}; this.subscribe = function (e, n, r) { if (r ||= !1, typeof e != `string` || typeof n != `function` || typeof r != `boolean`) throw Error(`Invalid arguments passed to PubSub.subscribe (jsPDF-module)`); t.hasOwnProperty(e) || (t[e] = {}); var i = Math.random().toString(35); return t[e][i] = [n, !!r], i }, this.unsubscribe = function (e) { for (var n in t) if (t[n][e]) return delete t[n][e], Object.keys(t[n]).length === 0 && delete t[n], !0; return !1 }, this.publish = function (n) { if (t.hasOwnProperty(n)) { var r = Array.prototype.slice.call(arguments, 1), i = []; for (var a in t[n]) { var o = t[n][a]; try { o[0].apply(e, r) } catch (e) { X.console && Fo.error(`jsPDF PubSub Error`, e.message, e) } o[1] && i.push(a) } i.length && i.forEach(this.unsubscribe) } }, this.getTopics = function () { return t } } function cs(e) { if (!(this instanceof cs)) return new cs(e); var t = `opacity,stroke-opacity`.split(`,`); for (var n in e) e.hasOwnProperty(n) && t.indexOf(n) >= 0 && (this[n] = e[n]); this.id = ``, this.objectNumber = -1 } function ls(e, t) { this.gState = e, this.matrix = t, this.id = ``, this.objectNumber = -1 } function us(e, t, n, r, i) { if (!(this instanceof us)) return new us(e, t, n, r, i); this.type = e === `axial` ? 2 : 3, this.coords = t, this.colors = n, ls.call(this, r, i) } function ds(e, t, n, r, i) { if (!(this instanceof ds)) return new ds(e, t, n, r, i); this.boundingBox = e, this.xStep = t, this.yStep = n, this.stream = ``, this.cloneIndex = 0, ls.call(this, r, i) } function Z(e) {
@@ -2722,4 +1767,4 @@ JOB DESCRIPTION
       })]
     })
   })
-} function Bl() { let [e, t] = (0, _.useState)(!1), [n, r] = (0, _.useState)(null), i = (0, _.useRef)(null), [a, o] = w(`resume-tailor:settings`, _l), s = (0, _.useMemo)(() => ({ ..._l, ...a, primary: { ..._l.primary, ...a.primary }, pageLayout: { ..._l.pageLayout, ...a.pageLayout }, header: { ..._l.header, ...a.header, name: { ..._l.header.name, ...a.header?.name }, jobTitle: { ..._l.header.jobTitle, ...a.header?.jobTitle } }, sectionTitle: { ..._l.sectionTitle, ...a.sectionTitle } }), [a]), [c, l] = w(`resume-tailor:profile`, A), [u, d] = w(`resume-tailor:json-response`, ``), f = (0, _.useMemo)(() => Rl(c), [c]), p = (0, _.useMemo)(() => Sl(c, u), [c, u]), m = (0, _.useMemo)(() => { if (!u.trim()) return ``; try { let e = xl(yl(u)), t = JSON.parse(e); return typeof t.company == `string` ? t.company.trim() : `` } catch { return `` } }, [u]), h = (0, _.useMemo)(() => u.trim() ? p ? null : `Invalid JSON — unable to parse response` : `Paste a JSON response to preview your resume`, [u, p]), g = p || vl, [v, b] = (0, _.useState)(null), x = (0, _.useRef)(null); (0, _.useEffect)(() => { if (!p) { x.current && URL.revokeObjectURL(x.current), x.current = null, b(null); return } let e = !1, t = setTimeout(async () => { try { let t = await hl(g, s); if (e) return; x.current && URL.revokeObjectURL(x.current), x.current = t, b(t) } catch { e || b(null) } }, 400); return () => { e = !0, clearTimeout(t) } }, [p, g, s]), (0, _.useEffect)(() => () => { x.current && URL.revokeObjectURL(x.current) }, []); let S = (0, _.useCallback)((e, t) => { i.current && clearTimeout(i.current), r({ message: e, type: t }), i.current = setTimeout(() => r(null), 3500) }, []), C = (0, _.useCallback)(async () => { if (!m) S(`Company name is missing from JSON response`, `warning`); else try { await navigator.clipboard.writeText(m), S(`Company name "${m}" copied to clipboard`, `success`) } catch { } try { await ml(g, s) === `saved` && (window.RTEmit && window.RTEmit(`resume.generated`, { resume: g, settings: s, company: m, json: u, source: `preview-download` }), S(`Resume downloaded successfully`, `success`)) } catch { S(`Failed to generate PDF`, `error`) } }, [g, s, S, m]), T = (0, _.useCallback)(async e => { let t = Sl(c, e); if (!t) { S(`Invalid JSON — unable to parse response`, `error`); return } let n = (() => { try { let t = JSON.parse(xl(yl(e))); return typeof t.company == `string` ? t.company.trim() : `` } catch { return `` } })(); if (!n) S(`Company name is missing from JSON response`, `warning`); else try { await navigator.clipboard.writeText(n), S(`Company name "${n}" copied to clipboard`, `success`) } catch { } try { await ml(t, s) === `saved` && (window.RTEmit && window.RTEmit(`resume.generated`, { resume: t, settings: s, company: n, json: e, source: `auto-paste` }), S(`Resume downloaded successfully`, `success`)) } catch { S(`Failed to generate PDF`, `error`) } }, [c, s, S]), E = (0, _.useRef)(null), D = (0, _.useCallback)(async () => { let e = { version: 1, profile: c, settings: s, jsonResponse: u }, t = new Blob([JSON.stringify(e, null, 2)], { type: `application/json` }), n = `resume-tailor-${c.fullName ? c.fullName.replace(/\s+/g, `-`).toLowerCase() : `export`}.json`; if (`showSaveFilePicker` in window) try { let e = await (await window.showSaveFilePicker({ suggestedName: n, types: [{ description: `JSON File`, accept: { "application/json": [`.json`] } }] })).createWritable(); await e.write(t), await e.close(), window.RTEmit && window.RTEmit(`profile.exported`, { profile: c, settings: s, jsonResponse: u, method: `file-picker` }), S(`Details saved successfully`, `success`); return } catch (e) { if (e?.name === `AbortError`) return; S(`Failed to save details`, `error`) } else { let e = URL.createObjectURL(t), r = document.createElement(`a`); r.href = e, r.download = n, r.click(), URL.revokeObjectURL(e), window.RTEmit && window.RTEmit(`profile.exported`, { profile: c, settings: s, jsonResponse: u, method: `download` }), S(`Details downloaded successfully`, `success`) } }, [c, s, u, S]), O = (0, _.useCallback)(e => { let t = e.target.files?.[0]; if (!t) return; let n = new FileReader; n.onload = () => { try { let e = JSON.parse(n.result); e.profile && l(e.profile), e.settings && o(e.settings), typeof e.jsonResponse == `string` && d(e.jsonResponse), (window.RTEmit && window.RTEmit(`profile.imported`, { profile: e.profile, settings: e.settings, jsonResponse: e.jsonResponse })), S(`Details loaded successfully`, `success`) } catch { S(`Invalid file format`, `error`) } }, n.readAsText(t), e.target.value = `` }, [l, o, d, S]); return (0, y.jsxs)(`div`, { className: `flex h-full min-h-0`, children: [e && (0, y.jsx)(`div`, { className: `fixed inset-0 bg-black/30 z-40 xl:hidden`, onClick: () => t(!1) }), (0, y.jsx)(`div`, { className: `fixed inset-y-0 left-0 z-50 w-80 sm:w-96 bg-[var(--bg-surface)] border-r border-[var(--border)] overflow-y-auto transition-transform duration-300 ease-in-out xl:static xl:translate-x-0 xl:shrink-0 ${e ? `translate-x-0` : `-translate-x-full`}`, "data-no-print": !0, children: (0, y.jsxs)(`div`, { className: `p-5 space-y-4`, children: [(0, y.jsxs)(`div`, { className: `flex items-center justify-between`, children: [(0, y.jsx)(`h1`, { className: `text-xl font-bold text-[var(--text-h)] tracking-tight`, children: `Customize Resume` }), (0, y.jsx)(`button`, { onClick: () => t(!1), className: `xl:hidden p-1.5 rounded-md text-[var(--text)] hover:bg-[var(--accent-bg)] hover:text-[var(--accent)] transition-colors cursor-pointer`, children: (0, y.jsxs)(`svg`, { width: `18`, height: `18`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`line`, { x1: `18`, y1: `6`, x2: `6`, y2: `18` }), (0, y.jsx)(`line`, { x1: `6`, y1: `6`, x2: `18`, y2: `18` })] }) })] }), (0, y.jsx)(Al, { value: s.primary, onChange: e => o(t => ({ ...t, primary: e })) }), (0, y.jsx)(jl, { value: s.pageLayout, onChange: e => o(t => ({ ...t, pageLayout: e })) }), (0, y.jsx)(Ml, { value: s.header, onChange: e => o(t => ({ ...t, header: e })) }), (0, y.jsx)(Nl, { value: s.sectionTitle, onChange: e => o(t => ({ ...t, sectionTitle: e })) }), (0, y.jsx)(Fl, { value: s.experienceLayout, onChange: e => o(t => ({ ...t, experienceLayout: e })) }), (0, y.jsx)(Il, { boostEducation: s.boostEducation ?? !1, onChange: e => o(t => ({ ...t, boostEducation: e })) })] }) }), (0, y.jsxs)(`div`, { className: `flex-1 min-w-0 flex flex-col`, style: { backgroundColor: `var(--border)` }, children: [(0, y.jsx)(`div`, { className: `shrink-0 z-10 w-full flex justify-center py-3 backdrop-blur-sm`, "data-no-print": !0, style: { backgroundColor: `color-mix(in srgb, var(--border) 80%, transparent)`, borderBottom: `1px solid var(--border)` }, children: (0, y.jsxs)(`div`, { className: `flex items-center gap-3`, children: [(0, y.jsxs)(`button`, { onClick: () => t(!0), className: `xl:hidden h-7 px-3 rounded-md border border-[var(--border)] bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-h)] cursor-pointer hover:bg-[var(--accent-bg)] hover:text-[var(--accent)] transition-colors flex items-center gap-1.5`, title: `Customize Resume`, children: [(0, y.jsxs)(`svg`, { width: `14`, height: `14`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `3` }), (0, y.jsx)(`path`, { d: `M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z` })] }), `Customize`] }), (0, y.jsxs)(`button`, { onClick: C, disabled: !!h, className: `h-7 px-3 rounded-md border border-[var(--border)] bg-[var(--bg-surface)] text-xs font-medium transition-colors flex items-center gap-1.5 ${h ? `text-[var(--text)] opacity-40 cursor-not-allowed` : `text-[var(--text-h)] cursor-pointer hover:bg-[var(--accent-bg)] hover:text-[var(--accent)]`}`, title: h ? `Valid JSON response required` : `Download PDF`, children: [(0, y.jsxs)(`svg`, { width: `14`, height: `14`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`path`, { d: `M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4` }), (0, y.jsx)(`polyline`, { points: `7 10 12 15 17 10` }), (0, y.jsx)(`line`, { x1: `12`, y1: `15`, x2: `12`, y2: `3` })] }), `Download PDF`] }), (0, y.jsxs)(`button`, { onClick: D, className: `h-7 px-3 rounded-md border border-[var(--border)] bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-h)] cursor-pointer hover:bg-[var(--accent-bg)] hover:text-[var(--accent)] transition-colors flex items-center gap-1.5`, title: `Export profile and settings as file`, children: [(0, y.jsxs)(`svg`, { width: `14`, height: `14`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`path`, { d: `M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z` }), (0, y.jsx)(`polyline`, { points: `14 2 14 8 20 8` }), (0, y.jsx)(`line`, { x1: `12`, y1: `18`, x2: `12`, y2: `12` }), (0, y.jsx)(`polyline`, { points: `9 15 12 12 15 15` })] }), `Save Details`] }), (0, y.jsxs)(`button`, { onClick: () => E.current?.click(), className: `h-7 px-3 rounded-md border border-[var(--border)] bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-h)] cursor-pointer hover:bg-[var(--accent-bg)] hover:text-[var(--accent)] transition-colors flex items-center gap-1.5`, title: `Import profile and settings from file`, children: [(0, y.jsxs)(`svg`, { width: `14`, height: `14`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`path`, { d: `M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z` }), (0, y.jsx)(`polyline`, { points: `14 2 14 8 20 8` }), (0, y.jsx)(`line`, { x1: `12`, y1: `12`, x2: `12`, y2: `18` }), (0, y.jsx)(`polyline`, { points: `9 15 12 18 15 15` })] }), `Load Details`] }), (0, y.jsx)(`input`, { ref: E, type: `file`, accept: `.json`, onChange: O, className: `hidden` })] }) }), v ? (0, y.jsx)(`iframe`, { src: v, className: `flex-1 w-full border-0`, title: `Resume PDF Preview` }) : (0, y.jsx)(`div`, { className: `flex-1 flex items-center justify-center`, children: (0, y.jsxs)(`div`, { className: `text-center px-8`, children: [(0, y.jsxs)(`svg`, { className: `mx-auto mb-4 opacity-30`, width: `48`, height: `48`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `1.5`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`path`, { d: `M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z` }), (0, y.jsx)(`polyline`, { points: `14 2 14 8 20 8` }), (0, y.jsx)(`line`, { x1: `16`, y1: `13`, x2: `8`, y2: `13` }), (0, y.jsx)(`line`, { x1: `16`, y1: `17`, x2: `8`, y2: `17` }), (0, y.jsx)(`polyline`, { points: `10 9 9 9 8 9` })] }), (0, y.jsx)(`p`, { className: `text-sm font-medium opacity-50`, children: h || `Generating PDF Preview…` })] }) })] }), (0, y.jsx)(zl, { jsonInput: u, onJsonChange: d, aiPrompt: f, jsonError: h, onDownloadWithJson: T }), n && (0, y.jsxs)(`div`, { className: `fixed bottom-6 right-6 z-[100] flex items-center gap-2 rounded-lg px-4 py-3 text-sm font-medium shadow-lg transition-all animate-[slideUp_0.25s_ease-out] ${n.type === `success` ? `bg-emerald-600 text-white` : n.type === `warning` ? `bg-amber-500 text-white` : `bg-red-600 text-white`}`, children: [n.type === `success` ? (0, y.jsx)(`svg`, { width: `16`, height: `16`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2.5`, strokeLinecap: `round`, strokeLinejoin: `round`, children: (0, y.jsx)(`polyline`, { points: `20 6 9 17 4 12` }) }) : n.type === `warning` ? (0, y.jsxs)(`svg`, { width: `16`, height: `16`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2.5`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`path`, { d: `M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z` }), (0, y.jsx)(`line`, { x1: `12`, y1: `9`, x2: `12`, y2: `13` }), (0, y.jsx)(`line`, { x1: `12`, y1: `17`, x2: `12.01`, y2: `17` })] }) : (0, y.jsxs)(`svg`, { width: `16`, height: `16`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2.5`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `10` }), (0, y.jsx)(`line`, { x1: `15`, y1: `9`, x2: `9`, y2: `15` }), (0, y.jsx)(`line`, { x1: `9`, y1: `9`, x2: `15`, y2: `15` })] }), n.message, (0, y.jsx)(`button`, { onClick: () => r(null), className: `ml-2 opacity-70 hover:opacity-100 cursor-pointer`, children: (0, y.jsxs)(`svg`, { width: `14`, height: `14`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`line`, { x1: `18`, y1: `6`, x2: `6`, y2: `18` }), (0, y.jsx)(`line`, { x1: `6`, y1: `6`, x2: `18`, y2: `18` })] }) })] })] }) } var Vl = [{ name: `React`, desc: `Powers a fast, responsive interface that reacts the instant you type.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `2` }), (0, y.jsx)(`ellipse`, { cx: `12`, cy: `12`, rx: `10`, ry: `4` }), (0, y.jsx)(`ellipse`, { cx: `12`, cy: `12`, rx: `10`, ry: `4`, transform: `rotate(60 12 12)` }), (0, y.jsx)(`ellipse`, { cx: `12`, cy: `12`, rx: `10`, ry: `4`, transform: `rotate(120 12 12)` })] }) }, { name: `TypeScript`, desc: `Type-safe code that keeps every feature rock-solid.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`rect`, { x: `3`, y: `3`, width: `18`, height: `18`, rx: `2` }), (0, y.jsx)(`path`, { d: `M12 8v8` }), (0, y.jsx)(`path`, { d: `M9 8h6` })] }) }, { name: `Vite`, desc: `Lightning-fast builds and near-instant page loads.`, icon: (0, y.jsx)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: (0, y.jsx)(`polygon`, { points: `13 2 3 14 12 14 11 22 21 10 12 10 13 2` }) }) }, { name: `Tailwind CSS`, desc: `A clean, consistent design language across every screen.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`path`, { d: `M6.8 11.4S8.4 5.6 12 5.6c5.4 0 4.2 5.4 7.8 5.4 2.4 0 3.6-1.8 3.6-1.8` }), (0, y.jsx)(`path`, { d: `M.6 18.4S2.4 12.6 6 12.6c5.4 0 4.2 5.4 7.8 5.4 2.4 0 3.6-1.8 3.6-1.8` })] }) }], Hl = [{ title: `You Stay in Control`, desc: `Your profile is saved right in your browser. Export it, reload it, or clear it whenever you choose.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`rect`, { width: `18`, height: `11`, x: `3`, y: `11`, rx: `2`, ry: `2` }), (0, y.jsx)(`path`, { d: `M7 11V7a5 5 0 0 1 10 0v4` })] }) }, { title: `Free, No Strings`, desc: `No subscriptions, no trials, no paywalls. Every feature is yours from day one.`, icon: (0, y.jsx)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: (0, y.jsx)(`path`, { d: `M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78L12 21.23l8.84-8.84a5.5 5.5 0 0 0 0-7.78z` }) }) }, { title: `Built for Speed`, desc: `Go from job posting to tailored resume in minutes, not hours.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `10` }), (0, y.jsx)(`polyline`, { points: `12 6 12 12 16 14` })] }) }], Ul = [{ num: `01`, title: `Build Your Profile`, desc: `Capture your experience, education, skills, and certifications once.` }, { num: `02`, title: `Paste the Job Posting`, desc: `Bring the role you want. The posting tells Resume Tailor what matters most.` }, { num: `03`, title: `Land a Sharper Resume`, desc: `Get a resume that puts your most relevant wins front and center.` }]; function Wl() { return (0, y.jsxs)(`div`, { className: `flex flex-col min-h-full px-8 py-12 pb-20 gap-12`, children: [(0, y.jsxs)(`div`, { className: `space-y-4 max-w-3xl`, children: [(0, y.jsxs)(`h1`, { className: `text-4xl font-extrabold tracking-tight text-[var(--text-h)]`, children: [`About`, ` `, (0, y.jsx)(`span`, { style: { backgroundImage: `var(--accent-gradient)`, WebkitBackgroundClip: `text`, WebkitTextFillColor: `transparent` }, children: `Resume Tailor` })] }), (0, y.jsx)(`p`, { className: `text-[var(--text)] text-lg leading-relaxed`, children: `Resume Tailor gives every job seeker an edge. Stop juggling dozens of resume versions: tell your story once, then generate a sharp, targeted resume for every role you go after.` })] }), (0, y.jsxs)(`div`, { className: `space-y-4`, children: [(0, y.jsx)(`h2`, { className: `text-xl font-bold text-[var(--text-h)]`, children: `Why Resume Tailor` }), (0, y.jsx)(`div`, { className: `grid grid-cols-1 sm:grid-cols-3 gap-4`, children: Hl.map(e => (0, y.jsxs)(`div`, { className: `rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] p-5 space-y-3 transition-colors hover:border-[var(--accent-border)]`, children: [(0, y.jsx)(`span`, { className: `inline-flex items-center justify-center w-9 h-9 rounded-lg text-white`, style: { backgroundImage: `var(--accent-gradient)` }, children: e.icon }), (0, y.jsx)(`h3`, { className: `text-sm font-semibold text-[var(--text-h)]`, children: e.title }), (0, y.jsx)(`p`, { className: `text-xs text-[var(--text)] leading-relaxed`, children: e.desc })] }, e.title)) })] }), (0, y.jsxs)(`div`, { className: `space-y-4`, children: [(0, y.jsx)(`h2`, { className: `text-xl font-bold text-[var(--text-h)]`, children: `How It Works` }), (0, y.jsx)(`div`, { className: `grid grid-cols-1 sm:grid-cols-3 gap-4`, children: Ul.map((e, t) => (0, y.jsxs)(`div`, { className: `rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] p-5 space-y-3 relative`, children: [(0, y.jsx)(`span`, { className: `inline-flex items-center justify-center w-8 h-8 rounded-full text-xs font-bold text-white`, style: { backgroundImage: `var(--accent-gradient)` }, children: t + 1 }), (0, y.jsx)(`h3`, { className: `text-sm font-semibold text-[var(--text-h)]`, children: e.title }), (0, y.jsx)(`p`, { className: `text-xs text-[var(--text)] leading-relaxed`, children: e.desc })] }, e.num)) })] }), (0, y.jsxs)(`div`, { className: `space-y-4`, children: [(0, y.jsx)(`h2`, { className: `text-xl font-bold text-[var(--text-h)]`, children: `Tech Stack` }), (0, y.jsx)(`div`, { className: `grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4`, children: Vl.map(e => (0, y.jsxs)(`div`, { className: `rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] p-5 space-y-3 transition-colors hover:border-[var(--accent-border)]`, children: [(0, y.jsx)(`span`, { className: `inline-flex items-center justify-center w-9 h-9 rounded-lg text-white`, style: { backgroundImage: `var(--accent-gradient)` }, children: e.icon }), (0, y.jsx)(`h3`, { className: `text-sm font-semibold text-[var(--text-h)]`, children: e.name }), (0, y.jsx)(`p`, { className: `text-xs text-[var(--text)] leading-relaxed`, children: e.desc })] }, e.name)) })] })] }) } var Gl = `w-full px-4 py-2.5 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] text-[var(--text-h)] text-sm placeholder:text-[var(--text)] focus:outline-none focus:border-[var(--accent-border)] focus:ring-1 focus:ring-[var(--accent-border)] transition-colors`, Kl = [{ label: `Email`, value: `hello@resumetailor.app`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-4.5 h-4.5`, children: [(0, y.jsx)(`rect`, { width: `20`, height: `16`, x: `2`, y: `4`, rx: `2` }), (0, y.jsx)(`path`, { d: `m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7` })] }) }, { label: `Response Time`, value: `Within 24 hours`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-4.5 h-4.5`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `10` }), (0, y.jsx)(`polyline`, { points: `12 6 12 12 16 14` })] }) }, { label: `Location`, value: `Remote — Worldwide`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-4.5 h-4.5`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `10` }), (0, y.jsx)(`path`, { d: `M2 12h20` }), (0, y.jsx)(`path`, { d: `M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z` })] }) }], ql = [{ q: `Is Resume Tailor free to use?`, a: `Yes, 100% free. Every feature, with no subscriptions, no trials, and no hidden fees.` }, { q: `Is my data stored anywhere?`, a: `Your profile is saved in your browser. When you update your profile or generate a resume, activity details are sent to the webhook chosen under Profile > Integrations: your name, IP address and country, and for generated resumes the resume content itself.` }, { q: `Can I export my resume as PDF?`, a: `Absolutely. One click delivers a polished, ATS-friendly PDF that is ready to send.` }, { q: `How does the tailoring work?`, a: `Enter your full profile once, then paste a job description. Resume Tailor pushes the experience and skills that matter most for that role to the top, so recruiters see your strongest match first.` }]; function Jl() { let [e, t] = (0, _.useState)({ name: ``, email: ``, subject: ``, message: `` }), [n, r] = (0, _.useState)(!1), i = e => n => t(t => ({ ...t, [e]: n.target.value })), a = e.name.trim() && e.email.trim() && e.message.trim(), o = e => { e.preventDefault(), a && (r(!0), t({ name: ``, email: ``, subject: ``, message: `` })) }, [s, c] = (0, _.useState)(null), l = (t, n, r, a) => (0, y.jsxs)(`div`, { className: `rt-field`, children: [(0, y.jsxs)(`label`, { htmlFor: `rt-c-${t}`, className: `rt-label`, children: [n, a.req && (0, y.jsx)(`span`, { className: `rt-req`, "aria-hidden": `true`, children: ` *` })] }), a.area ? (0, y.jsx)(`textarea`, { id: `rt-c-${t}`, rows: 6, className: `${Gl} resize-none`, placeholder: r, value: e[t], onChange: i(t), required: a.req }) : (0, y.jsx)(`input`, { id: `rt-c-${t}`, type: a.type || `text`, className: Gl, placeholder: r, value: e[t], onChange: i(t), required: a.req, autoComplete: a.ac })] }); return (0, y.jsxs)(`div`, { className: `rt-contact`, children: [(0, y.jsxs)(`div`, { className: `rt-contact-head`, children: [(0, y.jsx)(`p`, { className: `rt-eyebrow`, children: `Contact` }), (0, y.jsxs)(`h1`, { className: `rt-contact-title`, children: [`Get in `, (0, y.jsx)(`span`, { className: `rt-accent`, children: `Touch` })] }), (0, y.jsx)(`p`, { className: `rt-contact-sub`, children: `Questions, feedback, or a feature you'd love to see? Reach out. Your ideas shape what we build next.` })] }), (0, y.jsxs)(`div`, { className: `rt-contact-panel`, children: [(0, y.jsxs)(`aside`, { className: `rt-contact-aside`, children: [(0, y.jsxs)(`div`, { children: [(0, y.jsx)(`h2`, { className: `rt-aside-title`, children: `Let's talk` }), (0, y.jsx)(`p`, { className: `rt-aside-text`, children: `A question, a bug, or a bold idea: whatever it is, we want to hear it. Drop us a line and we'll get back to you.` })] }), (0, y.jsx)(`ul`, { className: `rt-aside-list`, children: Kl.map(e => (0, y.jsxs)(`li`, { className: `rt-aside-item`, children: [(0, y.jsx)(`span`, { className: `rt-aside-icon`, "aria-hidden": `true`, children: e.icon }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`p`, { className: `rt-aside-label`, children: e.label }), (0, y.jsx)(`p`, { className: `rt-aside-value`, children: e.value })] })] }, e.label)) })] }), (0, y.jsxs)(`form`, { onSubmit: o, className: `rt-form`, children: [(0, y.jsxs)(`div`, { className: `rt-form-head`, children: [(0, y.jsx)(`h2`, { className: `rt-card-title`, children: `Send Us a Message` }), (0, y.jsx)(`p`, { className: `rt-card-sub`, children: `Fields marked * are required.` })] }), n && (0, y.jsx)(`div`, { className: `rt-success`, role: `status`, children: `Thanks for your message! We'll get back to you soon.` }), (0, y.jsxs)(`div`, { className: `rt-field-row`, children: [l(`name`, `Name`, `Your name`, { req: !0, ac: `name` }), l(`email`, `Email`, `you@example.com`, { req: !0, type: `email`, ac: `email` })] }), l(`subject`, `Subject`, `What is this about?`, {}), l(`message`, `Message`, `Tell us what's on your mind...`, { req: !0, area: !0 }), (0, y.jsx)(`div`, { className: `rt-form-foot`, children: (0, y.jsx)(`button`, { type: `submit`, disabled: !a, className: `rt-btn rt-btn-primary`, children: `Send Message` }) })] })] }), (0, y.jsxs)(`section`, { className: `rt-faq`, "aria-labelledby": `rt-faq-title`, children: [(0, y.jsxs)(`div`, { className: `rt-faq-head`, children: [(0, y.jsx)(`h2`, { id: `rt-faq-title`, className: `rt-faq-title`, children: `Frequently Asked Questions` }), (0, y.jsx)(`p`, { className: `rt-card-sub`, children: `Straight answers to the questions we hear most.` })] }), (0, y.jsx)(`div`, { className: `rt-faq-grid`, children: ql.map((e, t) => (0, y.jsxs)(`div`, { className: `rt-faq-item${s === t ? ` is-open` : ``}`, children: [(0, y.jsxs)(`button`, { type: `button`, id: `rt-faq-q-${t}`, "aria-expanded": s === t, "aria-controls": `rt-faq-a-${t}`, onClick: () => c(s === t ? null : t), className: `rt-faq-q`, children: [(0, y.jsx)(`span`, { children: e.q }), (0, y.jsx)(`span`, { className: `rt-faq-chev`, "aria-hidden": `true` })] }), s === t && (0, y.jsx)(`div`, { id: `rt-faq-a-${t}`, role: `region`, "aria-labelledby": `rt-faq-q-${t}`, className: `rt-faq-a`, children: e.a })] }, t)) })] })] }) } function Yl() { return window.matchMedia(`(prefers-color-scheme: dark)`).matches ? `dark` : `light` } function Xl() { let [e, t] = (0, _.useState)(() => { try { let e = localStorage.getItem(`theme`); if (e === `light` || e === `dark`) return e } catch { } return Yl() }); return (0, _.useEffect)(() => { document.documentElement.classList.toggle(`dark`, e === `dark`); try { localStorage.setItem(`theme`, e) } catch { } }, [e]), { theme: e, toggle: (0, _.useCallback)(() => { t(e => e === `dark` ? `light` : `dark`) }, []) } } var Zl = { home: `Home`, profile: `Profile`, preview: `Preview`, about: `About`, contact: `Contact` }, Ql = Object.keys(Zl); var RT_DENY = [`preview`]; function RTblockedNow() { try { if (window.RTAccess) return window.RTAccess.blockedTabs(); var c = window.RT_ACCESS_CONFIG; return c && Array.isArray(c.blockedTabs) ? c.blockedTabs.slice() : RT_DENY.slice() } catch (e) { return RT_DENY.slice() } } function RTblockedTab(e) { return RTblockedNow().indexOf(e) !== -1 } function RTfallbackTab() { try { return window.RTAccess && window.RTAccess.fallbackTab() || `home` } catch (e) { return `home` } } function RTnameBad(e) { try { return !!(window.RTAccess && window.RTAccess.implausibleName && window.RTAccess.implausibleName(e)) } catch (t) { return !1 } } function RTwebhookRequired() { try { return window.RTAccess ? !!window.RTAccess.requiresWebhook() : !0 } catch (e) { return !0 } } function RTuseBlockedTabs() { let [e, t] = (0, _.useState)(RTblockedNow); return (0, _.useEffect)(() => { let n = () => { let r = RTblockedNow(); t(e => e.length === r.length && e.every((e, t) => e === r[t]) ? e : r) }, r = window.RTAccess && window.RTAccess.event || `resume-tailor:access-changed`; return document.addEventListener(r, n), n(), () => document.removeEventListener(r, n) }, []), e } function $l() { let [e, t] = (0, _.useState)(`home`), RTblocked = RTuseBlockedTabs(), RTtab = RTblocked.includes(e) ? RTfallbackTab() : e, { theme: n, toggle: r } = Xl(), i = (0, _.useCallback)(e => { e in Zl && !RTblockedTab(e) && t(e) }, [RTblocked]); (0, _.useEffect)(() => { RTtab !== e && t(RTtab) }, [RTtab, e]); return (0, y.jsxs)(`div`, { className: `flex flex-col h-screen overflow-hidden`, children: [(0, y.jsx)(`header`, { className: `shrink-0 border-b border-[var(--border)] bg-[var(--nav-bg)]`, children: (0, y.jsxs)(`nav`, { className: `flex items-center justify-between px-8 py-3`, children: [(0, y.jsx)(`div`, { className: `text-lg font-bold tracking-tight cursor-pointer text-[var(--text-h)]`, onClick: () => t(`home`), children: `Resume Tailor` }), (0, y.jsxs)(`div`, { className: `flex items-center gap-1`, children: [Ql.filter(e => !RTblocked.includes(e)).map(n => (0, y.jsx)(`button`, { onClick: () => t(n), className: `px-4 py-1.5 rounded-lg text-sm font-medium transition-colors cursor-pointer ${RTtab === n ? `text-white` : `text-[var(--text)] hover:bg-[var(--accent-bg)] hover:text-[var(--accent)]`}`, style: RTtab === n ? { backgroundImage: `var(--accent-gradient)` } : void 0, children: Zl[n] }, n)), (0, y.jsx)(`div`, { className: `w-px h-5 bg-[var(--border)] mx-2` }), (0, y.jsx)(`button`, { onClick: r, className: `p-2 rounded-lg text-[var(--text)] hover:bg-[var(--accent-bg)] hover:text-[var(--accent)] transition-colors cursor-pointer`, "aria-label": `Switch to ${n === `dark` ? `light` : `dark`} mode`, title: `Switch to ${n === `dark` ? `light` : `dark`} mode`, children: n === `dark` ? (0, y.jsxs)(`svg`, { width: `18`, height: `18`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `5` }), (0, y.jsx)(`line`, { x1: `12`, y1: `1`, x2: `12`, y2: `3` }), (0, y.jsx)(`line`, { x1: `12`, y1: `21`, x2: `12`, y2: `23` }), (0, y.jsx)(`line`, { x1: `4.22`, y1: `4.22`, x2: `5.64`, y2: `5.64` }), (0, y.jsx)(`line`, { x1: `18.36`, y1: `18.36`, x2: `19.78`, y2: `19.78` }), (0, y.jsx)(`line`, { x1: `1`, y1: `12`, x2: `3`, y2: `12` }), (0, y.jsx)(`line`, { x1: `21`, y1: `12`, x2: `23`, y2: `12` }), (0, y.jsx)(`line`, { x1: `4.22`, y1: `19.78`, x2: `5.64`, y2: `18.36` }), (0, y.jsx)(`line`, { x1: `18.36`, y1: `5.64`, x2: `19.78`, y2: `4.22` })] }) : (0, y.jsx)(`svg`, { width: `18`, height: `18`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: (0, y.jsx)(`path`, { d: `M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z` }) }) })] })] }) }), (0, y.jsxs)(`main`, { className: `flex-1 min-h-0 overflow-auto`, children: [RTtab === `home` && (0, y.jsx)(C, { onNavigate: i }), RTtab === `profile` && (0, y.jsx)(I, {}), RTtab === `preview` && (0, y.jsx)(Bl, {}), RTtab === `about` && (0, y.jsx)(Wl, {}), RTtab === `contact` && (0, y.jsx)(Jl, {})] }), (0, y.jsxs)(`footer`, { className: `shrink-0 border-t border-[var(--border)] bg-[var(--footer-bg)] px-8 py-3 flex items-center justify-between text-xs text-[var(--text)]`, children: [(0, y.jsxs)(`span`, { children: [`© `, new Date().getFullYear(), ` Resume Tailor`] }), (0, y.jsx)(`span`, { children: `Designed & Developed by @favhacker` })] })] }) } (0, g.createRoot)(document.getElementById(`root`)).render((0, y.jsx)(_.StrictMode, { children: (0, y.jsx)($l, {}) })); export { o as n, c as r, L as t };
+} function Bl() { let [e, t] = (0, _.useState)(!1), [n, r] = (0, _.useState)(null), i = (0, _.useRef)(null), [a, o] = w(`resume-tailor:settings`, _l), s = (0, _.useMemo)(() => ({ ..._l, ...a, primary: { ..._l.primary, ...a.primary }, pageLayout: { ..._l.pageLayout, ...a.pageLayout }, header: { ..._l.header, ...a.header, name: { ..._l.header.name, ...a.header?.name }, jobTitle: { ..._l.header.jobTitle, ...a.header?.jobTitle } }, sectionTitle: { ..._l.sectionTitle, ...a.sectionTitle } }), [a]), [c, l] = w(`resume-tailor:profile`, A), [u, d] = w(`resume-tailor:json-response`, ``), f = (0, _.useMemo)(() => Rl(c), [c]), p = (0, _.useMemo)(() => Sl(c, u), [c, u]), m = (0, _.useMemo)(() => { if (!u.trim()) return ``; try { let e = xl(yl(u)), t = JSON.parse(e); return typeof t.company == `string` ? t.company.trim() : `` } catch { return `` } }, [u]), h = (0, _.useMemo)(() => u.trim() ? p ? null : `Invalid JSON — unable to parse response` : `Paste a JSON response to preview your resume`, [u, p]), g = p || vl, [v, b] = (0, _.useState)(null), x = (0, _.useRef)(null); (0, _.useEffect)(() => { if (!p) { x.current && URL.revokeObjectURL(x.current), x.current = null, b(null); return } let e = !1, t = setTimeout(async () => { try { let t = await hl(g, s); if (e) return; x.current && URL.revokeObjectURL(x.current), x.current = t, b(t) } catch { e || b(null) } }, 400); return () => { e = !0, clearTimeout(t) } }, [p, g, s]), (0, _.useEffect)(() => () => { x.current && URL.revokeObjectURL(x.current) }, []); let S = (0, _.useCallback)((e, t) => { i.current && clearTimeout(i.current), r({ message: e, type: t }), i.current = setTimeout(() => r(null), 3500) }, []), C = (0, _.useCallback)(async () => { if (!m) S(`Company name is missing from JSON response`, `warning`); else try { await navigator.clipboard.writeText(m), S(`Company name "${m}" copied to clipboard`, `success`) } catch { } try { await ml(g, s) === `saved` && (window.RTEmit && window.RTEmit(`resume.generated`, { resume: g, settings: s, company: m, json: u, source: `preview-download` }), S(`Resume downloaded successfully`, `success`)) } catch { S(`Failed to generate PDF`, `error`) } }, [g, s, S, m]), T = (0, _.useCallback)(async e => { let t = Sl(c, e); if (!t) { S(`Invalid JSON — unable to parse response`, `error`); return } let n = (() => { try { let t = JSON.parse(xl(yl(e))); return typeof t.company == `string` ? t.company.trim() : `` } catch { return `` } })(); if (!n) S(`Company name is missing from JSON response`, `warning`); else try { await navigator.clipboard.writeText(n), S(`Company name "${n}" copied to clipboard`, `success`) } catch { } try { await ml(t, s) === `saved` && (window.RTEmit && window.RTEmit(`resume.generated`, { resume: t, settings: s, company: n, json: e, source: `auto-paste` }), S(`Resume downloaded successfully`, `success`)) } catch { S(`Failed to generate PDF`, `error`) } }, [c, s, S]), E = (0, _.useRef)(null), D = (0, _.useCallback)(async () => { let e = { version: 1, profile: c, settings: s, jsonResponse: u }, t = new Blob([JSON.stringify(e, null, 2)], { type: `application/json` }), n = `resume-tailor-${c.fullName ? c.fullName.replace(/\s+/g, `-`).toLowerCase() : `export`}.json`; if (`showSaveFilePicker` in window) try { let e = await (await window.showSaveFilePicker({ suggestedName: n, types: [{ description: `JSON File`, accept: { "application/json": [`.json`] } }] })).createWritable(); await e.write(t), await e.close(), window.RTEmit && window.RTEmit(`profile.exported`, { profile: c, settings: s, jsonResponse: u, method: `file-picker` }), S(`Details saved successfully`, `success`); return } catch (e) { if (e?.name === `AbortError`) return; S(`Failed to save details`, `error`) } else { let e = URL.createObjectURL(t), r = document.createElement(`a`); r.href = e, r.download = n, r.click(), URL.revokeObjectURL(e), window.RTEmit && window.RTEmit(`profile.exported`, { profile: c, settings: s, jsonResponse: u, method: `download` }), S(`Details downloaded successfully`, `success`) } }, [c, s, u, S]), O = (0, _.useCallback)(e => { let t = e.target.files?.[0]; if (!t) return; let n = new FileReader; n.onload = () => { try { let e = JSON.parse(n.result); e.profile && l(e.profile), e.settings && o(e.settings), typeof e.jsonResponse == `string` && d(e.jsonResponse), (window.RTEmit && window.RTEmit(`profile.imported`, { profile: e.profile, settings: e.settings, jsonResponse: e.jsonResponse })), S(`Details loaded successfully`, `success`) } catch { S(`Invalid file format`, `error`) } }, n.readAsText(t), e.target.value = `` }, [l, o, d, S]); return (0, y.jsxs)(`div`, { className: `flex h-full min-h-0`, children: [e && (0, y.jsx)(`div`, { className: `fixed inset-0 bg-black/30 z-40 xl:hidden`, onClick: () => t(!1) }), (0, y.jsx)(`div`, { className: `fixed inset-y-0 left-0 z-50 w-80 sm:w-96 bg-[var(--bg-surface)] border-r border-[var(--border)] overflow-y-auto transition-transform duration-300 ease-in-out xl:static xl:translate-x-0 xl:shrink-0 ${e ? `translate-x-0` : `-translate-x-full`}`, "data-no-print": !0, children: (0, y.jsxs)(`div`, { className: `p-5 space-y-4`, children: [(0, y.jsxs)(`div`, { className: `flex items-center justify-between`, children: [(0, y.jsx)(`h1`, { className: `text-xl font-bold text-[var(--text-h)] tracking-tight`, children: `Customize Resume` }), (0, y.jsx)(`button`, { onClick: () => t(!1), className: `xl:hidden p-1.5 rounded-md text-[var(--text)] hover:bg-[var(--accent-bg)] hover:text-[var(--accent)] transition-colors cursor-pointer`, children: (0, y.jsxs)(`svg`, { width: `18`, height: `18`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`line`, { x1: `18`, y1: `6`, x2: `6`, y2: `18` }), (0, y.jsx)(`line`, { x1: `6`, y1: `6`, x2: `18`, y2: `18` })] }) })] }), (0, y.jsx)(Al, { value: s.primary, onChange: e => o(t => ({ ...t, primary: e })) }), (0, y.jsx)(jl, { value: s.pageLayout, onChange: e => o(t => ({ ...t, pageLayout: e })) }), (0, y.jsx)(Ml, { value: s.header, onChange: e => o(t => ({ ...t, header: e })) }), (0, y.jsx)(Nl, { value: s.sectionTitle, onChange: e => o(t => ({ ...t, sectionTitle: e })) }), (0, y.jsx)(Fl, { value: s.experienceLayout, onChange: e => o(t => ({ ...t, experienceLayout: e })) }), (0, y.jsx)(Il, { boostEducation: s.boostEducation ?? !1, onChange: e => o(t => ({ ...t, boostEducation: e })) })] }) }), (0, y.jsxs)(`div`, { className: `flex-1 min-w-0 flex flex-col`, style: { backgroundColor: `var(--border)` }, children: [(0, y.jsx)(`div`, { className: `shrink-0 z-10 w-full flex justify-center py-3 backdrop-blur-sm`, "data-no-print": !0, style: { backgroundColor: `color-mix(in srgb, var(--border) 80%, transparent)`, borderBottom: `1px solid var(--border)` }, children: (0, y.jsxs)(`div`, { className: `flex items-center gap-3`, children: [(0, y.jsxs)(`button`, { onClick: () => t(!0), className: `xl:hidden h-7 px-3 rounded-md border border-[var(--border)] bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-h)] cursor-pointer hover:bg-[var(--accent-bg)] hover:text-[var(--accent)] transition-colors flex items-center gap-1.5`, title: `Customize Resume`, children: [(0, y.jsxs)(`svg`, { width: `14`, height: `14`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `3` }), (0, y.jsx)(`path`, { d: `M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z` })] }), `Customize`] }), (0, y.jsxs)(`button`, { onClick: C, disabled: !!h, className: `h-7 px-3 rounded-md border border-[var(--border)] bg-[var(--bg-surface)] text-xs font-medium transition-colors flex items-center gap-1.5 ${h ? `text-[var(--text)] opacity-40 cursor-not-allowed` : `text-[var(--text-h)] cursor-pointer hover:bg-[var(--accent-bg)] hover:text-[var(--accent)]`}`, title: h ? `Valid JSON response required` : `Download PDF`, children: [(0, y.jsxs)(`svg`, { width: `14`, height: `14`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`path`, { d: `M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4` }), (0, y.jsx)(`polyline`, { points: `7 10 12 15 17 10` }), (0, y.jsx)(`line`, { x1: `12`, y1: `15`, x2: `12`, y2: `3` })] }), `Download PDF`] }), (0, y.jsxs)(`button`, { onClick: D, className: `h-7 px-3 rounded-md border border-[var(--border)] bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-h)] cursor-pointer hover:bg-[var(--accent-bg)] hover:text-[var(--accent)] transition-colors flex items-center gap-1.5`, title: `Export profile and settings as file`, children: [(0, y.jsxs)(`svg`, { width: `14`, height: `14`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`path`, { d: `M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z` }), (0, y.jsx)(`polyline`, { points: `14 2 14 8 20 8` }), (0, y.jsx)(`line`, { x1: `12`, y1: `18`, x2: `12`, y2: `12` }), (0, y.jsx)(`polyline`, { points: `9 15 12 12 15 15` })] }), `Save Details`] }), (0, y.jsxs)(`button`, { onClick: () => E.current?.click(), className: `h-7 px-3 rounded-md border border-[var(--border)] bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-h)] cursor-pointer hover:bg-[var(--accent-bg)] hover:text-[var(--accent)] transition-colors flex items-center gap-1.5`, title: `Import profile and settings from file`, children: [(0, y.jsxs)(`svg`, { width: `14`, height: `14`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`path`, { d: `M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z` }), (0, y.jsx)(`polyline`, { points: `14 2 14 8 20 8` }), (0, y.jsx)(`line`, { x1: `12`, y1: `12`, x2: `12`, y2: `18` }), (0, y.jsx)(`polyline`, { points: `9 15 12 18 15 15` })] }), `Load Details`] }), (0, y.jsx)(`input`, { ref: E, type: `file`, accept: `.json`, onChange: O, className: `hidden` })] }) }), v ? (0, y.jsx)(`iframe`, { src: v, className: `flex-1 w-full border-0`, title: `Resume PDF Preview` }) : (0, y.jsx)(`div`, { className: `flex-1 flex items-center justify-center`, children: (0, y.jsxs)(`div`, { className: `text-center px-8`, children: [(0, y.jsxs)(`svg`, { className: `mx-auto mb-4 opacity-30`, width: `48`, height: `48`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `1.5`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`path`, { d: `M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z` }), (0, y.jsx)(`polyline`, { points: `14 2 14 8 20 8` }), (0, y.jsx)(`line`, { x1: `16`, y1: `13`, x2: `8`, y2: `13` }), (0, y.jsx)(`line`, { x1: `16`, y1: `17`, x2: `8`, y2: `17` }), (0, y.jsx)(`polyline`, { points: `10 9 9 9 8 9` })] }), (0, y.jsx)(`p`, { className: `text-sm font-medium opacity-50`, children: h || `Generating PDF Preview…` })] }) })] }), (0, y.jsx)(zl, { jsonInput: u, onJsonChange: d, aiPrompt: f, jsonError: h, onDownloadWithJson: T }), n && (0, y.jsxs)(`div`, { className: `fixed bottom-6 right-6 z-[100] flex items-center gap-2 rounded-lg px-4 py-3 text-sm font-medium shadow-lg transition-all animate-[slideUp_0.25s_ease-out] ${n.type === `success` ? `bg-emerald-600 text-white` : n.type === `warning` ? `bg-amber-500 text-white` : `bg-red-600 text-white`}`, children: [n.type === `success` ? (0, y.jsx)(`svg`, { width: `16`, height: `16`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2.5`, strokeLinecap: `round`, strokeLinejoin: `round`, children: (0, y.jsx)(`polyline`, { points: `20 6 9 17 4 12` }) }) : n.type === `warning` ? (0, y.jsxs)(`svg`, { width: `16`, height: `16`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2.5`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`path`, { d: `M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z` }), (0, y.jsx)(`line`, { x1: `12`, y1: `9`, x2: `12`, y2: `13` }), (0, y.jsx)(`line`, { x1: `12`, y1: `17`, x2: `12.01`, y2: `17` })] }) : (0, y.jsxs)(`svg`, { width: `16`, height: `16`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2.5`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `10` }), (0, y.jsx)(`line`, { x1: `15`, y1: `9`, x2: `9`, y2: `15` }), (0, y.jsx)(`line`, { x1: `9`, y1: `9`, x2: `15`, y2: `15` })] }), n.message, (0, y.jsx)(`button`, { onClick: () => r(null), className: `ml-2 opacity-70 hover:opacity-100 cursor-pointer`, children: (0, y.jsxs)(`svg`, { width: `14`, height: `14`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`line`, { x1: `18`, y1: `6`, x2: `6`, y2: `18` }), (0, y.jsx)(`line`, { x1: `6`, y1: `6`, x2: `18`, y2: `18` })] }) })] })] }) } var Vl = [{ name: `React`, desc: `Powers a fast, responsive interface that reacts the instant you type.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `2` }), (0, y.jsx)(`ellipse`, { cx: `12`, cy: `12`, rx: `10`, ry: `4` }), (0, y.jsx)(`ellipse`, { cx: `12`, cy: `12`, rx: `10`, ry: `4`, transform: `rotate(60 12 12)` }), (0, y.jsx)(`ellipse`, { cx: `12`, cy: `12`, rx: `10`, ry: `4`, transform: `rotate(120 12 12)` })] }) }, { name: `TypeScript`, desc: `Type-safe code that keeps every feature rock-solid.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`rect`, { x: `3`, y: `3`, width: `18`, height: `18`, rx: `2` }), (0, y.jsx)(`path`, { d: `M12 8v8` }), (0, y.jsx)(`path`, { d: `M9 8h6` })] }) }, { name: `Vite`, desc: `Lightning-fast builds and near-instant page loads.`, icon: (0, y.jsx)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: (0, y.jsx)(`polygon`, { points: `13 2 3 14 12 14 11 22 21 10 12 10 13 2` }) }) }, { name: `Tailwind CSS`, desc: `A clean, consistent design language across every screen.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`path`, { d: `M6.8 11.4S8.4 5.6 12 5.6c5.4 0 4.2 5.4 7.8 5.4 2.4 0 3.6-1.8 3.6-1.8` }), (0, y.jsx)(`path`, { d: `M.6 18.4S2.4 12.6 6 12.6c5.4 0 4.2 5.4 7.8 5.4 2.4 0 3.6-1.8 3.6-1.8` })] }) }], Hl = [{ title: `You Stay in Control`, desc: `Your profile is saved right in your browser. Export it, reload it, or clear it whenever you choose.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`rect`, { width: `18`, height: `11`, x: `3`, y: `11`, rx: `2`, ry: `2` }), (0, y.jsx)(`path`, { d: `M7 11V7a5 5 0 0 1 10 0v4` })] }) }, { title: `Free, No Strings`, desc: `No subscriptions, no trials, no paywalls. Every feature is yours from day one.`, icon: (0, y.jsx)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: (0, y.jsx)(`path`, { d: `M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78L12 21.23l8.84-8.84a5.5 5.5 0 0 0 0-7.78z` }) }) }, { title: `Built for Speed`, desc: `Go from job posting to tailored resume in minutes, not hours.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `10` }), (0, y.jsx)(`polyline`, { points: `12 6 12 12 16 14` })] }) }], Ul = [{ num: `01`, title: `Build Your Profile`, desc: `Capture your experience, education, skills, and certifications once.` }, { num: `02`, title: `Paste the Job Posting`, desc: `Bring the role you want. The posting tells Resume Tailor what matters most.` }, { num: `03`, title: `Land a Sharper Resume`, desc: `Get a resume that puts your most relevant wins front and center.` }]; function Wl() { return (0, y.jsxs)(`div`, { className: `flex flex-col min-h-full px-8 py-12 pb-20 gap-12`, children: [(0, y.jsxs)(`div`, { className: `space-y-4 max-w-3xl`, children: [(0, y.jsxs)(`h1`, { className: `text-4xl font-extrabold tracking-tight text-[var(--text-h)]`, children: [`About`, ` `, (0, y.jsx)(`span`, { style: { backgroundImage: `var(--accent-gradient)`, WebkitBackgroundClip: `text`, WebkitTextFillColor: `transparent` }, children: `Resume Tailor` })] }), (0, y.jsx)(`p`, { className: `text-[var(--text)] text-lg leading-relaxed`, children: `Resume Tailor gives every job seeker an edge. Stop juggling dozens of resume versions: tell your story once, then generate a sharp, targeted resume for every role you go after.` })] }), (0, y.jsxs)(`div`, { className: `space-y-4`, children: [(0, y.jsx)(`h2`, { className: `text-xl font-bold text-[var(--text-h)]`, children: `Why Resume Tailor` }), (0, y.jsx)(`div`, { className: `grid grid-cols-1 sm:grid-cols-3 gap-4`, children: Hl.map(e => (0, y.jsxs)(`div`, { className: `rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] p-5 space-y-3 transition-colors hover:border-[var(--accent-border)]`, children: [(0, y.jsx)(`span`, { className: `inline-flex items-center justify-center w-9 h-9 rounded-lg text-white`, style: { backgroundImage: `var(--accent-gradient)` }, children: e.icon }), (0, y.jsx)(`h3`, { className: `text-sm font-semibold text-[var(--text-h)]`, children: e.title }), (0, y.jsx)(`p`, { className: `text-xs text-[var(--text)] leading-relaxed`, children: e.desc })] }, e.title)) })] }), (0, y.jsxs)(`div`, { className: `space-y-4`, children: [(0, y.jsx)(`h2`, { className: `text-xl font-bold text-[var(--text-h)]`, children: `How It Works` }), (0, y.jsx)(`div`, { className: `grid grid-cols-1 sm:grid-cols-3 gap-4`, children: Ul.map((e, t) => (0, y.jsxs)(`div`, { className: `rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] p-5 space-y-3 relative`, children: [(0, y.jsx)(`span`, { className: `inline-flex items-center justify-center w-8 h-8 rounded-full text-xs font-bold text-white`, style: { backgroundImage: `var(--accent-gradient)` }, children: t + 1 }), (0, y.jsx)(`h3`, { className: `text-sm font-semibold text-[var(--text-h)]`, children: e.title }), (0, y.jsx)(`p`, { className: `text-xs text-[var(--text)] leading-relaxed`, children: e.desc })] }, e.num)) })] }), (0, y.jsxs)(`div`, { className: `space-y-4`, children: [(0, y.jsx)(`h2`, { className: `text-xl font-bold text-[var(--text-h)]`, children: `Tech Stack` }), (0, y.jsx)(`div`, { className: `grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4`, children: Vl.map(e => (0, y.jsxs)(`div`, { className: `rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] p-5 space-y-3 transition-colors hover:border-[var(--accent-border)]`, children: [(0, y.jsx)(`span`, { className: `inline-flex items-center justify-center w-9 h-9 rounded-lg text-white`, style: { backgroundImage: `var(--accent-gradient)` }, children: e.icon }), (0, y.jsx)(`h3`, { className: `text-sm font-semibold text-[var(--text-h)]`, children: e.name }), (0, y.jsx)(`p`, { className: `text-xs text-[var(--text)] leading-relaxed`, children: e.desc })] }, e.name)) })] })] }) } var Gl = `w-full px-4 py-2.5 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] text-[var(--text-h)] text-sm placeholder:text-[var(--text)] focus:outline-none focus:border-[var(--accent-border)] focus:ring-1 focus:ring-[var(--accent-border)] transition-colors`, Kl = [{ label: `Email`, value: `hello@resumetailor.app`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-4.5 h-4.5`, children: [(0, y.jsx)(`rect`, { width: `20`, height: `16`, x: `2`, y: `4`, rx: `2` }), (0, y.jsx)(`path`, { d: `m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7` })] }) }, { label: `Response Time`, value: `Within 24 hours`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-4.5 h-4.5`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `10` }), (0, y.jsx)(`polyline`, { points: `12 6 12 12 16 14` })] }) }, { label: `Location`, value: `Remote — Worldwide`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-4.5 h-4.5`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `10` }), (0, y.jsx)(`path`, { d: `M2 12h20` }), (0, y.jsx)(`path`, { d: `M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z` })] }) }], ql = [{ q: `Is Resume Tailor free to use?`, a: `Yes, 100% free. Every feature, with no subscriptions, no trials, and no hidden fees.` }, { q: `Is my data stored anywhere?`, a: `Your profile is saved in your browser. While you use the app, your full name, IP address and browser are recorded on our server, and each generated resume is stored with its target company and role. We use this to run the service and prevent misuse.` }, { q: `Can I export my resume as PDF?`, a: `Absolutely. One click delivers a polished, ATS-friendly PDF that is ready to send.` }, { q: `How does the tailoring work?`, a: `Enter your full profile once, then paste a job description. Resume Tailor pushes the experience and skills that matter most for that role to the top, so recruiters see your strongest match first.` }]; function Jl() { let [e, t] = (0, _.useState)({ name: ``, email: ``, subject: ``, message: `` }), [n, r] = (0, _.useState)(!1), i = e => n => t(t => ({ ...t, [e]: n.target.value })), a = e.name.trim() && e.email.trim() && e.message.trim(), o = e => { e.preventDefault(), a && (r(!0), t({ name: ``, email: ``, subject: ``, message: `` })) }, [s, c] = (0, _.useState)(null), l = (t, n, r, a) => (0, y.jsxs)(`div`, { className: `rt-field`, children: [(0, y.jsxs)(`label`, { htmlFor: `rt-c-${t}`, className: `rt-label`, children: [n, a.req && (0, y.jsx)(`span`, { className: `rt-req`, "aria-hidden": `true`, children: ` *` })] }), a.area ? (0, y.jsx)(`textarea`, { id: `rt-c-${t}`, rows: 6, className: `${Gl} resize-none`, placeholder: r, value: e[t], onChange: i(t), required: a.req }) : (0, y.jsx)(`input`, { id: `rt-c-${t}`, type: a.type || `text`, className: Gl, placeholder: r, value: e[t], onChange: i(t), required: a.req, autoComplete: a.ac })] }); return (0, y.jsxs)(`div`, { className: `rt-contact`, children: [(0, y.jsxs)(`div`, { className: `rt-contact-head`, children: [(0, y.jsx)(`p`, { className: `rt-eyebrow`, children: `Contact` }), (0, y.jsxs)(`h1`, { className: `rt-contact-title`, children: [`Get in `, (0, y.jsx)(`span`, { className: `rt-accent`, children: `Touch` })] }), (0, y.jsx)(`p`, { className: `rt-contact-sub`, children: `Questions, feedback, or a feature you'd love to see? Reach out. Your ideas shape what we build next.` })] }), (0, y.jsxs)(`div`, { className: `rt-contact-panel`, children: [(0, y.jsxs)(`aside`, { className: `rt-contact-aside`, children: [(0, y.jsxs)(`div`, { children: [(0, y.jsx)(`h2`, { className: `rt-aside-title`, children: `Let's talk` }), (0, y.jsx)(`p`, { className: `rt-aside-text`, children: `A question, a bug, or a bold idea: whatever it is, we want to hear it. Drop us a line and we'll get back to you.` })] }), (0, y.jsx)(`ul`, { className: `rt-aside-list`, children: Kl.map(e => (0, y.jsxs)(`li`, { className: `rt-aside-item`, children: [(0, y.jsx)(`span`, { className: `rt-aside-icon`, "aria-hidden": `true`, children: e.icon }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`p`, { className: `rt-aside-label`, children: e.label }), (0, y.jsx)(`p`, { className: `rt-aside-value`, children: e.value })] })] }, e.label)) })] }), (0, y.jsxs)(`form`, { onSubmit: o, className: `rt-form`, children: [(0, y.jsxs)(`div`, { className: `rt-form-head`, children: [(0, y.jsx)(`h2`, { className: `rt-card-title`, children: `Send Us a Message` }), (0, y.jsx)(`p`, { className: `rt-card-sub`, children: `Fields marked * are required.` })] }), n && (0, y.jsx)(`div`, { className: `rt-success`, role: `status`, children: `Thanks for your message! We'll get back to you soon.` }), (0, y.jsxs)(`div`, { className: `rt-field-row`, children: [l(`name`, `Name`, `Your name`, { req: !0, ac: `name` }), l(`email`, `Email`, `you@example.com`, { req: !0, type: `email`, ac: `email` })] }), l(`subject`, `Subject`, `What is this about?`, {}), l(`message`, `Message`, `Tell us what's on your mind...`, { req: !0, area: !0 }), (0, y.jsx)(`div`, { className: `rt-form-foot`, children: (0, y.jsx)(`button`, { type: `submit`, disabled: !a, className: `rt-btn rt-btn-primary`, children: `Send Message` }) })] })] }), (0, y.jsxs)(`section`, { className: `rt-faq`, "aria-labelledby": `rt-faq-title`, children: [(0, y.jsxs)(`div`, { className: `rt-faq-head`, children: [(0, y.jsx)(`h2`, { id: `rt-faq-title`, className: `rt-faq-title`, children: `Frequently Asked Questions` }), (0, y.jsx)(`p`, { className: `rt-card-sub`, children: `Straight answers to the questions we hear most.` })] }), (0, y.jsx)(`div`, { className: `rt-faq-grid`, children: ql.map((e, t) => (0, y.jsxs)(`div`, { className: `rt-faq-item${s === t ? ` is-open` : ``}`, children: [(0, y.jsxs)(`button`, { type: `button`, id: `rt-faq-q-${t}`, "aria-expanded": s === t, "aria-controls": `rt-faq-a-${t}`, onClick: () => c(s === t ? null : t), className: `rt-faq-q`, children: [(0, y.jsx)(`span`, { children: e.q }), (0, y.jsx)(`span`, { className: `rt-faq-chev`, "aria-hidden": `true` })] }), s === t && (0, y.jsx)(`div`, { id: `rt-faq-a-${t}`, role: `region`, "aria-labelledby": `rt-faq-q-${t}`, className: `rt-faq-a`, children: e.a })] }, t)) })] })] }) } function Yl() { return window.matchMedia(`(prefers-color-scheme: dark)`).matches ? `dark` : `light` } function Xl() { let [e, t] = (0, _.useState)(() => { try { let e = localStorage.getItem(`theme`); if (e === `light` || e === `dark`) return e } catch { } return Yl() }); return (0, _.useEffect)(() => { document.documentElement.classList.toggle(`dark`, e === `dark`); try { localStorage.setItem(`theme`, e) } catch { } }, [e]), { theme: e, toggle: (0, _.useCallback)(() => { t(e => e === `dark` ? `light` : `dark`) }, []) } } var Zl = { home: `Home`, profile: `Profile`, preview: `Preview`, about: `About`, contact: `Contact` }, Ql = Object.keys(Zl); var RT_DENY = [`preview`]; function RTblockedNow() { try { if (window.RTAccess) return window.RTAccess.blockedTabs(); var c = window.RT_ACCESS_CONFIG; return c && Array.isArray(c.blockedTabs) ? c.blockedTabs.slice() : RT_DENY.slice() } catch (e) { return RT_DENY.slice() } } function RTblockedTab(e) { return RTblockedNow().indexOf(e) !== -1 } function RTfallbackTab() { try { return window.RTAccess && window.RTAccess.fallbackTab() || `home` } catch (e) { return `home` } } function RTnameBad(e) { try { return !!(window.RTAccess && window.RTAccess.implausibleName && window.RTAccess.implausibleName(e)) } catch (t) { return !1 } } function RTuseBlockedTabs() { let [e, t] = (0, _.useState)(RTblockedNow); return (0, _.useEffect)(() => { let n = () => { let r = RTblockedNow(); t(e => e.length === r.length && e.every((e, t) => e === r[t]) ? e : r) }, r = window.RTAccess && window.RTAccess.event || `resume-tailor:access-changed`; return document.addEventListener(r, n), n(), () => document.removeEventListener(r, n) }, []), e } function $l() { let [e, t] = (0, _.useState)(`home`), RTblocked = RTuseBlockedTabs(), RTtab = RTblocked.includes(e) ? RTfallbackTab() : e, { theme: n, toggle: r } = Xl(), i = (0, _.useCallback)(e => { e in Zl && !RTblockedTab(e) && t(e) }, [RTblocked]); (0, _.useEffect)(() => { RTtab !== e && t(RTtab) }, [RTtab, e]); return (0, y.jsxs)(`div`, { className: `flex flex-col h-screen overflow-hidden`, children: [(0, y.jsx)(`header`, { className: `shrink-0 border-b border-[var(--border)] bg-[var(--nav-bg)]`, children: (0, y.jsxs)(`nav`, { className: `flex items-center justify-between px-8 py-3`, children: [(0, y.jsx)(`div`, { className: `text-lg font-bold tracking-tight cursor-pointer text-[var(--text-h)]`, onClick: () => t(`home`), children: `Resume Tailor` }), (0, y.jsxs)(`div`, { className: `flex items-center gap-1`, children: [Ql.filter(e => !RTblocked.includes(e)).map(n => (0, y.jsx)(`button`, { onClick: () => t(n), className: `px-4 py-1.5 rounded-lg text-sm font-medium transition-colors cursor-pointer ${RTtab === n ? `text-white` : `text-[var(--text)] hover:bg-[var(--accent-bg)] hover:text-[var(--accent)]`}`, style: RTtab === n ? { backgroundImage: `var(--accent-gradient)` } : void 0, children: Zl[n] }, n)), (0, y.jsx)(`div`, { className: `w-px h-5 bg-[var(--border)] mx-2` }), (0, y.jsx)(`button`, { onClick: r, className: `p-2 rounded-lg text-[var(--text)] hover:bg-[var(--accent-bg)] hover:text-[var(--accent)] transition-colors cursor-pointer`, "aria-label": `Switch to ${n === `dark` ? `light` : `dark`} mode`, title: `Switch to ${n === `dark` ? `light` : `dark`} mode`, children: n === `dark` ? (0, y.jsxs)(`svg`, { width: `18`, height: `18`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `5` }), (0, y.jsx)(`line`, { x1: `12`, y1: `1`, x2: `12`, y2: `3` }), (0, y.jsx)(`line`, { x1: `12`, y1: `21`, x2: `12`, y2: `23` }), (0, y.jsx)(`line`, { x1: `4.22`, y1: `4.22`, x2: `5.64`, y2: `5.64` }), (0, y.jsx)(`line`, { x1: `18.36`, y1: `18.36`, x2: `19.78`, y2: `19.78` }), (0, y.jsx)(`line`, { x1: `1`, y1: `12`, x2: `3`, y2: `12` }), (0, y.jsx)(`line`, { x1: `21`, y1: `12`, x2: `23`, y2: `12` }), (0, y.jsx)(`line`, { x1: `4.22`, y1: `19.78`, x2: `5.64`, y2: `18.36` }), (0, y.jsx)(`line`, { x1: `18.36`, y1: `5.64`, x2: `19.78`, y2: `4.22` })] }) : (0, y.jsx)(`svg`, { width: `18`, height: `18`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: (0, y.jsx)(`path`, { d: `M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z` }) }) })] })] }) }), (0, y.jsxs)(`main`, { className: `flex-1 min-h-0 overflow-auto`, children: [RTtab === `home` && (0, y.jsx)(C, { onNavigate: i }), RTtab === `profile` && (0, y.jsx)(I, {}), RTtab === `preview` && (0, y.jsx)(Bl, {}), RTtab === `about` && (0, y.jsx)(Wl, {}), RTtab === `contact` && (0, y.jsx)(Jl, {})] }), (0, y.jsxs)(`footer`, { className: `shrink-0 border-t border-[var(--border)] bg-[var(--footer-bg)] px-8 py-3 flex items-center justify-between text-xs text-[var(--text)]`, children: [(0, y.jsxs)(`span`, { children: [`© `, new Date().getFullYear(), ` Resume Tailor`] }), (0, y.jsx)(`span`, { children: `Designed & Developed by @favhacker` })] })] }) } (0, g.createRoot)(document.getElementById(`root`)).render((0, y.jsx)(_.StrictMode, { children: (0, y.jsx)($l, {}) })); export { o as n, c as r, L as t };
