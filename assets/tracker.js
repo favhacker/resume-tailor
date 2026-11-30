@@ -206,9 +206,11 @@
           try { data = text ? JSON.parse(text) : null; } catch (e) { /* not JSON */ }
           if (res.ok) return data;
           var err = new Error((data && data.message) || ('HTTP ' + res.status));
-          /* 404 = function not found: the site was deployed before the
-             database was updated. Keep the record until it is. */
-          err.retry = res.status >= 500 || res.status === 429 || res.status === 404;
+          err.code = data && data.code;
+          /* 404 = function not found: the site is newer than the database.
+             Keep the record (without using up attempts) until it is updated. */
+          err.missing = res.status === 404;
+          err.retry = res.status >= 500 || res.status === 429 || err.missing;
           throw err;
         });
       }, function (e) {
@@ -308,16 +310,35 @@
     return heartbeat();
   }
 
+  /* A database set up before p_client_key existed has the 5-argument
+     function only. Rather than wait for it to be updated, send without the
+     key; the server's 30-second duplicate check still applies. */
+  function withoutKey(body) {
+    var b = {}, k;
+    for (k in body) if (k !== 'p_client_key') b[k] = body[k];
+    return b;
+  }
+
+  function logRpc(body) {
+    return rpc('rt_log_generation', body).catch(function (e) {
+      if (e.missing && 'p_client_key' in body) {
+        log('database has no p_client_key yet; sending without it');
+        return rpc('rt_log_generation', withoutKey(body));
+      }
+      throw e;
+    });
+  }
+
   // 'sent' | 'drop' | 'retry' | 'offline'
   function deliver(item) {
     return ensureProfile(item.body.p_profile_id).then(function () {
-      return rpc('rt_log_generation', item.body);
+      return logRpc(item.body);
     }).then(function (r) {
       if (r) setBlocked(item.body.p_profile_id, !!r.blocked);
       log('generation ' + (r && r.saved ? 'saved' : 'already saved'));
       return 'sent';
     }, function (e) {
-      if (e.offline) return 'offline';
+      if (e.offline || e.missing) return 'offline';   // wait, without using up attempts
       if (e.retry || /unknown profile/.test(e.message)) return 'retry';
       log('generation refused: ' + e.message);
       return 'drop';
