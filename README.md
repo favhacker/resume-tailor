@@ -75,6 +75,12 @@ so it survives renames and export/import) and calls two Supabase functions:
 - `rt_log_generation` after each generated resume: company, role and the AI's
   JSON response.
 
+All of it runs in the background: the app never waits on the database. A
+generated resume is written to an outbox in localStorage first and sent from
+there, so it survives a closed tab or being offline, and carries a key so a
+resend is stored once. In the admin console, block / unblock / delete update
+the screen at once and are undone with a notice if the server refuses.
+
 The visitor's key cannot read any table. Everything else is behind the admin
 console in the `console-*` folder: active sessions, each profile's name history,
 IP addresses and resumes (with JSON download), and per-profile block / unblock.
@@ -82,7 +88,7 @@ Only the one admin account configured inside Supabase can sign in to it; the
 unlisted address is not what protects it.
 
 The database itself is created by `supabase/setup.sql`, pasted into the
-Supabase SQL Editor. That file names the admin account, so it is kept out of
+Supabase SQL Editor. Re-running it is safe and is how changes to it are applied. That file names the admin account, so it is kept out of
 git (see `.gitignore`).
 
 The Supabase url and publishable key are stored encrypted in

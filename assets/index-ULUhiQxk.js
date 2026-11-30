@@ -43,6 +43,11 @@ window.RT_TRACKER_CONFIG = {
   encryptedUrl: 'N0SB1W48xGJ-X3XmvnqkzVeHXYgEkd1xfYqFJGGRaZ2rpXzihZKe_-l8LLAX8Ljv-kMfg2cfZswOMX_nQ9tdFsHyZMQ',
   encryptedKey: 'a5RncJ9aUX_S5bBDkCmYZl19l-QUBZuYZlkyWYtdvNECYx9GMAFZuIrCxmFu7U-mxG_hAGIYnEcvdmNRvUlA1djdlsoaHbNdysw',
 
+  /* The admin console's folder, relative to the site root, encrypted with
+     urlKey like the values above. Five quick clicks on the logo icon open it.
+     Moving the console means re-encrypting its new folder name here. */
+  encryptedConsolePath: 'ztkDv-Wp8DHnNS-b-SrciMXpr5BNDthqi_Os-G-cYSK_CgfezX6ljhMTSKpNA557Cw',
+
   /* How often an open tab reports that it is still open. The admin console
      treats a session as active when it reported within the last 2 minutes. */
   heartbeatSeconds: 60
@@ -61,15 +66,30 @@ window.RT_TRACKER_CONFIG = {
  *   - While a tab is open, reports the profile id and full name about once a
  *     minute (rt_heartbeat). The server records the IP address and browser,
  *     keeps the full-name history, and answers whether the profile is blocked.
- *   - After each generated resume, sends the target company, the role and the
- *     AI's JSON response (rt_log_generation). Failed sends wait in
- *     localStorage and retry with the next heartbeat.
+ *   - After each generated resume, records the target company, the role and
+ *     the AI's JSON response (rt_log_generation).
+ *
+ * EVERYTHING HERE RUNS IN THE BACKGROUND. Nothing the app does waits on the
+ * database, and a slow or failing database never shows up in the UI:
+ *   - RTEmit() only hands the event over and returns at once; the work runs
+ *     later, when the browser is idle.
+ *   - The first heartbeat waits until the app has rendered.
+ *   - A generated resume is written to an outbox in localStorage FIRST and
+ *     sent from there, so it survives a closed tab, a reload or being offline,
+ *     and goes out on the next heartbeat or the next visit. Each record carries
+ *     its own key, so a resend after a lost response is not stored twice.
+ *   - Small requests use keepalive, so they still complete when the tab closes.
+ *   - Tabs share the outbox and take turns sending it (Web Locks), so two open
+ *     tabs do not send the same record at the same time.
  *
  * Exposes:
  *   window.RTEmit(type, ctx)        - called by the bundle; 'profile.updated',
  *                                     'profile.imported', 'resume.generated'
  *   window.RTTracker.isBlocked(id)  - last answer from the server for that
  *                                     profile id (cached across reloads)
+ *   window.RTLogoTap(event)         - called by the logo on every click; five
+ *                                     quick clicks on its icon open the admin
+ *                                     console (see "console shortcut" below)
  *
  * The visitor's browser can only call those two database functions. It cannot
  * read anything back except "blocked or not" for its own profile.
@@ -81,11 +101,13 @@ window.RT_TRACKER_CONFIG = {
   var DEVICE_KEY = 'resume-tailor:device-id';
   var SESSION_KEY = 'resume-tailor:session-id';
   var BLOCKED_KEY = 'resume-tailor:profile-state';
-  var QUEUE_KEY = 'resume-tailor:pending-generations';
+  var OUTBOX_KEY = 'resume-tailor:pending-generations';
+  var LOCK_NAME = 'resume-tailor:outbox';
   var LOG_PREFIX = '[resume-tailor]';
-  var MAX_QUEUE = 20;
-  var MAX_ATTEMPTS = 6;
-  var MAX_RAW = 900000;   // the server refuses anything over 1,000,000 chars
+  var MAX_OUTBOX = 20;
+  var MAX_ATTEMPTS = 6;      // server-side failures; being offline does not count
+  var MAX_RAW = 900000;      // the server refuses anything over 1,000,000 chars
+  var KEEPALIVE_MAX = 60000; // browsers cap keepalive bodies at 64 KB
   var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
   /* Left behind by the Discord webhook this replaced: its retry queue held
@@ -104,6 +126,10 @@ window.RT_TRACKER_CONFIG = {
     try { console.log.apply(console, [LOG_PREFIX].concat([].slice.call(arguments))); } catch (e) { /* no console */ }
   }
 
+  function warn(e) {
+    try { console.warn(LOG_PREFIX, 'tracker error', e); } catch (e2) { /* no console */ }
+  }
+
   function str(v) { return typeof v === 'string' ? v.trim() : ''; }
   function validId(v) { return typeof v === 'string' && UUID.test(v); }
 
@@ -117,6 +143,17 @@ window.RT_TRACKER_CONFIG = {
     return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
   }
 
+  /* Runs fn outside the current task - when the browser is idle, and at the
+     latest after `max` ms - so nothing here ever runs inside an app click or
+     render. Errors stay in here. */
+  function later(fn, max) {
+    var run = function () { try { fn(); } catch (e) { warn(e); } };
+    try {
+      if (typeof window.requestIdleCallback === 'function') { window.requestIdleCallback(run, { timeout: max || 2000 }); return; }
+    } catch (e) { /* fall through */ }
+    setTimeout(run, 0);
+  }
+
   function readJSON(store, key, fallback) {
     try {
       var raw = store.getItem(key);
@@ -125,7 +162,7 @@ window.RT_TRACKER_CONFIG = {
   }
 
   function writeJSON(store, key, value) {
-    try { store.setItem(key, JSON.stringify(value)); } catch (e) { /* quota / private mode */ }
+    try { store.setItem(key, JSON.stringify(value)); return true; } catch (e) { return false; }
   }
 
   /* -------------------------------------------------------- identity --- */
@@ -208,26 +245,31 @@ window.RT_TRACKER_CONFIG = {
     return endpoint;
   }
 
-  /* Rejects with err.retry = true for network trouble and server errors, and
-     false for a request the server refused (bad input, rate limit). */
+  /* Rejects with err.offline for network trouble, err.retry for server-side
+     trouble worth trying again, and neither for a request the server refused
+     (bad input, rate limit). */
   function rpc(name, body) {
     return getEndpoint().then(function (ep) {
+      var payload = JSON.stringify(body);
       return fetch(ep.url + '/rest/v1/rpc/' + name, {
         method: 'POST',
         headers: { apikey: ep.key, Authorization: 'Bearer ' + ep.key, 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
+        body: payload,
+        keepalive: payload.length < KEEPALIVE_MAX
       }).then(function (res) {
         return res.text().then(function (text) {
           var data = null;
           try { data = text ? JSON.parse(text) : null; } catch (e) { /* not JSON */ }
           if (res.ok) return data;
           var err = new Error((data && data.message) || ('HTTP ' + res.status));
-          err.retry = res.status >= 500 || res.status === 429;
+          /* 404 = function not found: the site was deployed before the
+             database was updated. Keep the record until it is. */
+          err.retry = res.status >= 500 || res.status === 429 || res.status === 404;
           throw err;
         });
       }, function (e) {
         var err = new Error('network error: ' + (e && e.message));
-        err.retry = true;
+        err.retry = err.offline = true;
         throw err;
       });
     });
@@ -261,7 +303,7 @@ window.RT_TRACKER_CONFIG = {
       return false;
     }).then(function (ok) {
       inFlight = null;
-      if (ok) flushQueue();
+      if (ok && !flushing) later(flushOutbox);
       /* The name or profile changed while the request was out. */
       if (ok && (profile.id !== confirmed.id || profile.name !== confirmed.name)) scheduleBeat(500);
       return ok;
@@ -271,7 +313,7 @@ window.RT_TRACKER_CONFIG = {
 
   function scheduleBeat(ms) {
     clearTimeout(nameTimer);
-    nameTimer = setTimeout(heartbeat, ms);
+    nameTimer = setTimeout(function () { later(heartbeat); }, ms);
   }
 
   function onProfile(p) {
@@ -280,6 +322,112 @@ window.RT_TRACKER_CONFIG = {
     if (next.id && profile.id && next.id !== profile.id) newSession();
     profile = next;
     if (profile.id && (profile.id !== confirmed.id || profile.name !== confirmed.name)) scheduleBeat(2500);
+  }
+
+  /* --------------------------------------------------------- outbox --- */
+
+  var memoryOutbox = [];   // records that did not fit in localStorage
+  var flushing = false;
+  var flushAgain = false;
+
+  function readOutbox() {
+    var q = readJSON(localStorage, OUTBOX_KEY, []);
+    if (!Array.isArray(q)) return [];
+    var changed = false;
+    q = q.filter(function (it) { return it && it.body; });
+    q.forEach(function (it) { if (!validId(it.key)) { it.key = uuid(); changed = true; } });
+    if (changed) writeJSON(localStorage, OUTBOX_KEY, q);
+    return q;
+  }
+
+  function addToOutbox(item) {
+    var q = readOutbox();
+    q.push(item);
+    while (q.length > MAX_OUTBOX) q.shift();
+    if (!writeJSON(localStorage, OUTBOX_KEY, q)) memoryOutbox.push(item);   // too big to store: send from memory
+  }
+
+  /* Replace (or with null, remove) one stored record, re-reading first so a
+     record another tab added meanwhile is kept. */
+  function replaceStored(key, item) {
+    var q = readOutbox(), out = [];
+    for (var i = 0; i < q.length; i++) {
+      if (q[i].key !== key) out.push(q[i]);
+      else if (item) out.push(item);
+    }
+    writeJSON(localStorage, OUTBOX_KEY, out);
+  }
+
+  /* The server only accepts a record for a profile it has seen this session. */
+  function ensureProfile(id) {
+    if (confirmed.id === id || id !== profile.id) return Promise.resolve();
+    return heartbeat();
+  }
+
+  // 'sent' | 'drop' | 'retry' | 'offline'
+  function deliver(item) {
+    return ensureProfile(item.body.p_profile_id).then(function () {
+      return rpc('rt_log_generation', item.body);
+    }).then(function (r) {
+      if (r) setBlocked(item.body.p_profile_id, !!r.blocked);
+      log('generation ' + (r && r.saved ? 'saved' : 'already saved'));
+      return 'sent';
+    }, function (e) {
+      if (e.offline) return 'offline';
+      if (e.retry || /unknown profile/.test(e.message)) return 'retry';
+      log('generation refused: ' + e.message);
+      return 'drop';
+    });
+  }
+
+  function drain() {
+    var list = readOutbox().map(function (it) { return [it, true]; })
+      .concat(memoryOutbox.splice(0).map(function (it) { return [it, false]; }));
+    var keepMemory = [], offline = false;
+    return list.reduce(function (chain, pair) {
+      return chain.then(function () {
+        var item = pair[0], inStore = pair[1];
+        if (offline) { if (!inStore) keepMemory.push(item); return; }
+        return deliver(item).then(function (res) {
+          if (res === 'offline') { offline = true; if (!inStore) keepMemory.push(item); return; }
+          if (res === 'retry') {
+            item.attempts = (item.attempts || 0) + 1;
+            if (item.attempts < MAX_ATTEMPTS) {
+              if (inStore) replaceStored(item.key, item); else keepMemory.push(item);
+              return;
+            }
+            log('generation dropped after ' + item.attempts + ' attempts');
+          }
+          if (inStore) replaceStored(item.key, null);
+        });
+      });
+    }, Promise.resolve()).then(function () {
+      memoryOutbox = keepMemory.concat(memoryOutbox);
+    });
+  }
+
+  /* Sends whatever is waiting. One tab at a time holds the outbox; a record
+     added while sending triggers one more pass. Records that keep failing wait
+     for the next heartbeat, which is the retry interval. */
+  function flushOutbox() {
+    if (!cfg()) return;
+    if (flushing) { flushAgain = true; return; }
+    flushing = true;
+    var finished = false;
+    var done = function () {
+      if (finished) return;
+      finished = true;
+      flushing = false;
+      if (flushAgain) { flushAgain = false; later(flushOutbox); }
+    };
+    var run = function () { return drain().then(done, function (e) { warn(e); done(); }); };
+    try {
+      if (navigator.locks && typeof navigator.locks.request === 'function') {
+        navigator.locks.request(LOCK_NAME, run).catch(function (e) { warn(e); done(); });
+        return;
+      }
+    } catch (e) { /* no Web Locks */ }
+    run();
   }
 
   /* ------------------------------------------------------ generations --- */
@@ -301,58 +449,12 @@ window.RT_TRACKER_CONFIG = {
     return { unparsed: text.slice(0, MAX_RAW) };
   }
 
-  function queue() {
-    var q = readJSON(localStorage, QUEUE_KEY, []);
-    return Array.isArray(q) ? q : [];
-  }
-
-  function enqueue(item) {
-    var q = queue();
-    q.push(item);
-    while (q.length > MAX_QUEUE) q.shift();
-    writeJSON(localStorage, QUEUE_KEY, q);
-  }
-
-  function send(item) {
-    return rpc('rt_log_generation', item.body).then(function (r) {
-      log('generation ' + (r && r.saved ? 'saved' : 'already saved'));
-      if (r && item.body.p_profile_id) setBlocked(item.body.p_profile_id, !!r.blocked);
-    });
-  }
-
-  /* Retries what is waiting. An item for a profile the server has not seen
-     yet ("unknown profile") stays queued until that profile's heartbeat. */
-  var flushing = false;
-  function flushQueue() {
-    if (flushing) return;
-    var q = queue();
-    if (!q.length) return;
-    flushing = true;
-    writeJSON(localStorage, QUEUE_KEY, []);
-    var keep = [];
-    q.reduce(function (p, item) {
-      return p.then(function () {
-        return send(item).catch(function (e) {
-          item.attempts = (item.attempts || 0) + 1;
-          if ((e.retry || /unknown profile/.test(e.message)) && item.attempts < MAX_ATTEMPTS) keep.push(item);
-          else log('generation dropped: ' + e.message);
-        });
-      });
-    }, Promise.resolve()).then(function () {
-      flushing = false;
-      if (keep.length) {
-        var later = queue();
-        writeJSON(localStorage, QUEUE_KEY, keep.concat(later).slice(-MAX_QUEUE));
-      }
-    });
-  }
-
   function logGeneration(ctx) {
     if (!cfg()) return;
     // The profile as saved right now - the generating tab may not have emitted yet.
     var p = current(readJSON(localStorage, PROFILE_KEY, null));
     if (!p.id) p = profile;
-    if (!p.id) { log('generation not sent: profile has no id yet'); return; }
+    if (!p.id) { log('generation not recorded: profile has no id yet'); return; }
 
     var resume = ctx && ctx.resume && typeof ctx.resume === 'object' ? ctx.resume : {};
     var json = parseResponse(ctx && ctx.json);
@@ -360,71 +462,101 @@ window.RT_TRACKER_CONFIG = {
     var text = JSON.stringify(json);
     if (text.length > MAX_RAW) json = { truncated: true, unparsed: text.slice(0, MAX_RAW) };
 
-    var item = {
+    var key = uuid();
+    addToOutbox({
+      key: key,
+      at: new Date().toISOString(),
       attempts: 0,
       body: {
         p_profile_id: p.id,
         p_session_id: sessionId(),
         p_company: str(ctx && ctx.company).slice(0, 300),
         p_role: str(resume.jobTitle).slice(0, 300),
-        p_resume: json
+        p_resume: json,
+        p_client_key: key
       }
-    };
-
-    var go = function () {
-      return send(item).catch(function (e) {
-        if (e.retry || /unknown profile/.test(e.message)) { enqueue(item); log('generation queued: ' + e.message); }
-        else log('generation refused: ' + e.message);
-      });
-    };
-    // The server only accepts generations for a profile it has seen.
-    if (confirmed.id === p.id) go();
-    else heartbeat().then(go);
+    });
+    flushOutbox();
   }
 
   /* ------------------------------------------------------------ boot --- */
 
-  function boot() {
+  /* Runs synchronously, before the app's first render, and only touches
+     localStorage: a saved profile gets its id here so the very first render
+     already carries it. A brand-new visitor has no saved profile yet; the app
+     assigns the id when it first saves one. */
+  try {
+    var saved = readJSON(localStorage, PROFILE_KEY, null);
+    if (saved && typeof saved === 'object' && !Array.isArray(saved) && !validId(saved.rtProfileId)) {
+      saved.rtProfileId = uuid();
+      localStorage.setItem(PROFILE_KEY, JSON.stringify(saved));
+      profile = current(saved);
+    }
+  } catch (e) { /* storage unavailable */ }
+
+  /* Everything else waits until the app has rendered and the browser is idle. */
+  function start() {
     var i;
     for (i = 0; i < LEGACY_LOCAL.length; i++) { try { localStorage.removeItem(LEGACY_LOCAL[i]); } catch (e) { /* ignore */ } }
     for (i = 0; i < LEGACY_SESSION.length; i++) { try { sessionStore && sessionStore.removeItem(LEGACY_SESSION[i]); } catch (e) { /* ignore */ } }
 
-    /* Give a saved profile its id before the app reads it, so the very first
-       render already carries it. A brand-new visitor has no saved profile yet;
-       the app assigns the id when it first saves one. */
-    try {
-      var saved = readJSON(localStorage, PROFILE_KEY, null);
-      if (saved && typeof saved === 'object' && !Array.isArray(saved) && !validId(saved.rtProfileId)) {
-        saved.rtProfileId = uuid();
-        localStorage.setItem(PROFILE_KEY, JSON.stringify(saved));
-        profile = current(saved);
-      }
-    } catch (e) { /* storage unavailable */ }
-
     if (!cfg()) return;
-    heartbeat();
+    heartbeat();   // also flushes anything left in the outbox from last time
     var every = Math.max(20, Number(cfg().heartbeatSeconds) || 60) * 1000;
-    setInterval(function () { if (Date.now() - lastBeat >= every - 1000) heartbeat(); }, every);
+    setInterval(function () { if (Date.now() - lastBeat >= every - 1000) later(heartbeat); }, every);
     document.addEventListener('visibilitychange', function () {
-      if (document.visibilityState === 'visible' && Date.now() - lastBeat > 30000) heartbeat();
+      if (document.visibilityState === 'visible' && Date.now() - lastBeat > 30000) later(heartbeat);
     });
+    window.addEventListener('online', function () { later(heartbeat); });
   }
 
-  boot();
+  later(start, 3000);
 
+  /* ------------------------------------------------ console shortcut --- */
+  /* Five quick clicks on the logo icon open the admin console. The bundle's
+     logo calls RTLogoTap(event) on every click; only clicks on the icon (the
+     square drawn before the name) count, each within TAP_GAP ms of the last.
+     The folder name is stored encrypted (encryptedConsolePath). This is only
+     a way in: the console still requires the admin sign-in. Works even with
+     tracking switched off. */
+  var TAPS = 5, TAP_GAP = 700, ICON_WIDTH = 44;
+  var taps = 0, lastTap = 0, opening = false;
+
+  function logoTap(e) {
+    var el = e && e.currentTarget;
+    if (el && typeof el.getBoundingClientRect === 'function' && typeof e.clientX === 'number') {
+      if (e.clientX - el.getBoundingClientRect().left > ICON_WIDTH) { taps = 0; return; }   // the name, not the icon
+    }
+    var now = Date.now();
+    taps = now - lastTap <= TAP_GAP ? taps + 1 : 1;
+    lastTap = now;
+    if (taps < TAPS) return;
+    taps = 0;
+    openConsole();
+  }
+
+  function openConsole() {
+    var c = window.RT_TRACKER_CONFIG || {};
+    if (opening || !str(c.urlKey) || !str(c.encryptedConsolePath)) return;
+    opening = true;
+    decrypt(c.urlKey, c.encryptedConsolePath).then(function (path) {
+      window.location.assign(new URL(path, document.baseURI).href);
+    }, function (e) { opening = false; warn(e); });
+  }
+
+  /* Hands the event over and returns immediately; see the top of the file. */
   function emit(type, ctx) {
-    try {
+    later(function () {
       if (type === 'profile.updated' || type === 'profile.imported') onProfile(ctx && ctx.profile);
       else if (type === 'resume.generated') logGeneration(ctx);
-    } catch (e) {
-      try { console.warn(LOG_PREFIX, 'tracker error', e); } catch (e2) { /* ignore */ }
-    }
+    });
   }
 
   var API = {
     isBlocked: isBlocked,
     profileId: function () { return profile.id; },
-    heartbeat: heartbeat
+    heartbeat: heartbeat,
+    flush: flushOutbox
   };
 
   /* Non-writable so typing `RTTracker = ...` into a console does not swap it
@@ -432,8 +564,9 @@ window.RT_TRACKER_CONFIG = {
   try {
     Object.defineProperty(window, 'RTEmit', { value: emit, writable: false, configurable: false, enumerable: true });
     Object.defineProperty(window, 'RTTracker', { value: API, writable: false, configurable: false, enumerable: true });
+    Object.defineProperty(window, 'RTLogoTap', { value: function (e) { try { logoTap(e); } catch (err) { warn(err); } }, writable: false, configurable: false, enumerable: true });
   } catch (e) {
-    try { window.RTEmit = emit; window.RTTracker = API; } catch (e2) { /* already defined */ }
+    try { window.RTEmit = emit; window.RTTracker = API; window.RTLogoTap = logoTap; } catch (e2) { /* already defined */ }
   }
 })();
 
@@ -1767,4 +1900,4 @@ JOB DESCRIPTION
       })]
     })
   })
-} function Bl() { let [e, t] = (0, _.useState)(!1), [n, r] = (0, _.useState)(null), i = (0, _.useRef)(null), [a, o] = w(`resume-tailor:settings`, _l), s = (0, _.useMemo)(() => ({ ..._l, ...a, primary: { ..._l.primary, ...a.primary }, pageLayout: { ..._l.pageLayout, ...a.pageLayout }, header: { ..._l.header, ...a.header, name: { ..._l.header.name, ...a.header?.name }, jobTitle: { ..._l.header.jobTitle, ...a.header?.jobTitle } }, sectionTitle: { ..._l.sectionTitle, ...a.sectionTitle } }), [a]), [c, l] = w(`resume-tailor:profile`, A), [u, d] = w(`resume-tailor:json-response`, ``), f = (0, _.useMemo)(() => Rl(c), [c]), p = (0, _.useMemo)(() => Sl(c, u), [c, u]), m = (0, _.useMemo)(() => { if (!u.trim()) return ``; try { let e = xl(yl(u)), t = JSON.parse(e); return typeof t.company == `string` ? t.company.trim() : `` } catch { return `` } }, [u]), h = (0, _.useMemo)(() => u.trim() ? p ? null : `Invalid JSON — unable to parse response` : `Paste a JSON response to preview your resume`, [u, p]), g = p || vl, [v, b] = (0, _.useState)(null), x = (0, _.useRef)(null); (0, _.useEffect)(() => { if (!p) { x.current && URL.revokeObjectURL(x.current), x.current = null, b(null); return } let e = !1, t = setTimeout(async () => { try { let t = await hl(g, s); if (e) return; x.current && URL.revokeObjectURL(x.current), x.current = t, b(t) } catch { e || b(null) } }, 400); return () => { e = !0, clearTimeout(t) } }, [p, g, s]), (0, _.useEffect)(() => () => { x.current && URL.revokeObjectURL(x.current) }, []); let S = (0, _.useCallback)((e, t) => { i.current && clearTimeout(i.current), r({ message: e, type: t }), i.current = setTimeout(() => r(null), 3500) }, []), C = (0, _.useCallback)(async () => { if (!m) S(`Company name is missing from JSON response`, `warning`); else try { await navigator.clipboard.writeText(m), S(`Company name "${m}" copied to clipboard`, `success`) } catch { } try { await ml(g, s) === `saved` && (window.RTEmit && window.RTEmit(`resume.generated`, { resume: g, settings: s, company: m, json: u, source: `preview-download` }), S(`Resume downloaded successfully`, `success`)) } catch { S(`Failed to generate PDF`, `error`) } }, [g, s, S, m]), T = (0, _.useCallback)(async e => { let t = Sl(c, e); if (!t) { S(`Invalid JSON — unable to parse response`, `error`); return } let n = (() => { try { let t = JSON.parse(xl(yl(e))); return typeof t.company == `string` ? t.company.trim() : `` } catch { return `` } })(); if (!n) S(`Company name is missing from JSON response`, `warning`); else try { await navigator.clipboard.writeText(n), S(`Company name "${n}" copied to clipboard`, `success`) } catch { } try { await ml(t, s) === `saved` && (window.RTEmit && window.RTEmit(`resume.generated`, { resume: t, settings: s, company: n, json: e, source: `auto-paste` }), S(`Resume downloaded successfully`, `success`)) } catch { S(`Failed to generate PDF`, `error`) } }, [c, s, S]), E = (0, _.useRef)(null), D = (0, _.useCallback)(async () => { let e = { version: 1, profile: c, settings: s, jsonResponse: u }, t = new Blob([JSON.stringify(e, null, 2)], { type: `application/json` }), n = `resume-tailor-${c.fullName ? c.fullName.replace(/\s+/g, `-`).toLowerCase() : `export`}.json`; if (`showSaveFilePicker` in window) try { let e = await (await window.showSaveFilePicker({ suggestedName: n, types: [{ description: `JSON File`, accept: { "application/json": [`.json`] } }] })).createWritable(); await e.write(t), await e.close(), window.RTEmit && window.RTEmit(`profile.exported`, { profile: c, settings: s, jsonResponse: u, method: `file-picker` }), S(`Details saved successfully`, `success`); return } catch (e) { if (e?.name === `AbortError`) return; S(`Failed to save details`, `error`) } else { let e = URL.createObjectURL(t), r = document.createElement(`a`); r.href = e, r.download = n, r.click(), URL.revokeObjectURL(e), window.RTEmit && window.RTEmit(`profile.exported`, { profile: c, settings: s, jsonResponse: u, method: `download` }), S(`Details downloaded successfully`, `success`) } }, [c, s, u, S]), O = (0, _.useCallback)(e => { let t = e.target.files?.[0]; if (!t) return; let n = new FileReader; n.onload = () => { try { let e = JSON.parse(n.result); e.profile && l(e.profile), e.settings && o(e.settings), typeof e.jsonResponse == `string` && d(e.jsonResponse), (window.RTEmit && window.RTEmit(`profile.imported`, { profile: e.profile, settings: e.settings, jsonResponse: e.jsonResponse })), S(`Details loaded successfully`, `success`) } catch { S(`Invalid file format`, `error`) } }, n.readAsText(t), e.target.value = `` }, [l, o, d, S]); return (0, y.jsxs)(`div`, { className: `flex h-full min-h-0`, children: [e && (0, y.jsx)(`div`, { className: `fixed inset-0 bg-black/30 z-40 xl:hidden`, onClick: () => t(!1) }), (0, y.jsx)(`div`, { className: `fixed inset-y-0 left-0 z-50 w-80 sm:w-96 bg-[var(--bg-surface)] border-r border-[var(--border)] overflow-y-auto transition-transform duration-300 ease-in-out xl:static xl:translate-x-0 xl:shrink-0 ${e ? `translate-x-0` : `-translate-x-full`}`, "data-no-print": !0, children: (0, y.jsxs)(`div`, { className: `p-5 space-y-4`, children: [(0, y.jsxs)(`div`, { className: `flex items-center justify-between`, children: [(0, y.jsx)(`h1`, { className: `text-xl font-bold text-[var(--text-h)] tracking-tight`, children: `Customize Resume` }), (0, y.jsx)(`button`, { onClick: () => t(!1), className: `xl:hidden p-1.5 rounded-md text-[var(--text)] hover:bg-[var(--accent-bg)] hover:text-[var(--accent)] transition-colors cursor-pointer`, children: (0, y.jsxs)(`svg`, { width: `18`, height: `18`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`line`, { x1: `18`, y1: `6`, x2: `6`, y2: `18` }), (0, y.jsx)(`line`, { x1: `6`, y1: `6`, x2: `18`, y2: `18` })] }) })] }), (0, y.jsx)(Al, { value: s.primary, onChange: e => o(t => ({ ...t, primary: e })) }), (0, y.jsx)(jl, { value: s.pageLayout, onChange: e => o(t => ({ ...t, pageLayout: e })) }), (0, y.jsx)(Ml, { value: s.header, onChange: e => o(t => ({ ...t, header: e })) }), (0, y.jsx)(Nl, { value: s.sectionTitle, onChange: e => o(t => ({ ...t, sectionTitle: e })) }), (0, y.jsx)(Fl, { value: s.experienceLayout, onChange: e => o(t => ({ ...t, experienceLayout: e })) }), (0, y.jsx)(Il, { boostEducation: s.boostEducation ?? !1, onChange: e => o(t => ({ ...t, boostEducation: e })) })] }) }), (0, y.jsxs)(`div`, { className: `flex-1 min-w-0 flex flex-col`, style: { backgroundColor: `var(--border)` }, children: [(0, y.jsx)(`div`, { className: `shrink-0 z-10 w-full flex justify-center py-3 backdrop-blur-sm`, "data-no-print": !0, style: { backgroundColor: `color-mix(in srgb, var(--border) 80%, transparent)`, borderBottom: `1px solid var(--border)` }, children: (0, y.jsxs)(`div`, { className: `flex items-center gap-3`, children: [(0, y.jsxs)(`button`, { onClick: () => t(!0), className: `xl:hidden h-7 px-3 rounded-md border border-[var(--border)] bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-h)] cursor-pointer hover:bg-[var(--accent-bg)] hover:text-[var(--accent)] transition-colors flex items-center gap-1.5`, title: `Customize Resume`, children: [(0, y.jsxs)(`svg`, { width: `14`, height: `14`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `3` }), (0, y.jsx)(`path`, { d: `M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z` })] }), `Customize`] }), (0, y.jsxs)(`button`, { onClick: C, disabled: !!h, className: `h-7 px-3 rounded-md border border-[var(--border)] bg-[var(--bg-surface)] text-xs font-medium transition-colors flex items-center gap-1.5 ${h ? `text-[var(--text)] opacity-40 cursor-not-allowed` : `text-[var(--text-h)] cursor-pointer hover:bg-[var(--accent-bg)] hover:text-[var(--accent)]`}`, title: h ? `Valid JSON response required` : `Download PDF`, children: [(0, y.jsxs)(`svg`, { width: `14`, height: `14`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`path`, { d: `M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4` }), (0, y.jsx)(`polyline`, { points: `7 10 12 15 17 10` }), (0, y.jsx)(`line`, { x1: `12`, y1: `15`, x2: `12`, y2: `3` })] }), `Download PDF`] }), (0, y.jsxs)(`button`, { onClick: D, className: `h-7 px-3 rounded-md border border-[var(--border)] bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-h)] cursor-pointer hover:bg-[var(--accent-bg)] hover:text-[var(--accent)] transition-colors flex items-center gap-1.5`, title: `Export profile and settings as file`, children: [(0, y.jsxs)(`svg`, { width: `14`, height: `14`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`path`, { d: `M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z` }), (0, y.jsx)(`polyline`, { points: `14 2 14 8 20 8` }), (0, y.jsx)(`line`, { x1: `12`, y1: `18`, x2: `12`, y2: `12` }), (0, y.jsx)(`polyline`, { points: `9 15 12 12 15 15` })] }), `Save Details`] }), (0, y.jsxs)(`button`, { onClick: () => E.current?.click(), className: `h-7 px-3 rounded-md border border-[var(--border)] bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-h)] cursor-pointer hover:bg-[var(--accent-bg)] hover:text-[var(--accent)] transition-colors flex items-center gap-1.5`, title: `Import profile and settings from file`, children: [(0, y.jsxs)(`svg`, { width: `14`, height: `14`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`path`, { d: `M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z` }), (0, y.jsx)(`polyline`, { points: `14 2 14 8 20 8` }), (0, y.jsx)(`line`, { x1: `12`, y1: `12`, x2: `12`, y2: `18` }), (0, y.jsx)(`polyline`, { points: `9 15 12 18 15 15` })] }), `Load Details`] }), (0, y.jsx)(`input`, { ref: E, type: `file`, accept: `.json`, onChange: O, className: `hidden` })] }) }), v ? (0, y.jsx)(`iframe`, { src: v, className: `flex-1 w-full border-0`, title: `Resume PDF Preview` }) : (0, y.jsx)(`div`, { className: `flex-1 flex items-center justify-center`, children: (0, y.jsxs)(`div`, { className: `text-center px-8`, children: [(0, y.jsxs)(`svg`, { className: `mx-auto mb-4 opacity-30`, width: `48`, height: `48`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `1.5`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`path`, { d: `M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z` }), (0, y.jsx)(`polyline`, { points: `14 2 14 8 20 8` }), (0, y.jsx)(`line`, { x1: `16`, y1: `13`, x2: `8`, y2: `13` }), (0, y.jsx)(`line`, { x1: `16`, y1: `17`, x2: `8`, y2: `17` }), (0, y.jsx)(`polyline`, { points: `10 9 9 9 8 9` })] }), (0, y.jsx)(`p`, { className: `text-sm font-medium opacity-50`, children: h || `Generating PDF Preview…` })] }) })] }), (0, y.jsx)(zl, { jsonInput: u, onJsonChange: d, aiPrompt: f, jsonError: h, onDownloadWithJson: T }), n && (0, y.jsxs)(`div`, { className: `fixed bottom-6 right-6 z-[100] flex items-center gap-2 rounded-lg px-4 py-3 text-sm font-medium shadow-lg transition-all animate-[slideUp_0.25s_ease-out] ${n.type === `success` ? `bg-emerald-600 text-white` : n.type === `warning` ? `bg-amber-500 text-white` : `bg-red-600 text-white`}`, children: [n.type === `success` ? (0, y.jsx)(`svg`, { width: `16`, height: `16`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2.5`, strokeLinecap: `round`, strokeLinejoin: `round`, children: (0, y.jsx)(`polyline`, { points: `20 6 9 17 4 12` }) }) : n.type === `warning` ? (0, y.jsxs)(`svg`, { width: `16`, height: `16`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2.5`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`path`, { d: `M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z` }), (0, y.jsx)(`line`, { x1: `12`, y1: `9`, x2: `12`, y2: `13` }), (0, y.jsx)(`line`, { x1: `12`, y1: `17`, x2: `12.01`, y2: `17` })] }) : (0, y.jsxs)(`svg`, { width: `16`, height: `16`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2.5`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `10` }), (0, y.jsx)(`line`, { x1: `15`, y1: `9`, x2: `9`, y2: `15` }), (0, y.jsx)(`line`, { x1: `9`, y1: `9`, x2: `15`, y2: `15` })] }), n.message, (0, y.jsx)(`button`, { onClick: () => r(null), className: `ml-2 opacity-70 hover:opacity-100 cursor-pointer`, children: (0, y.jsxs)(`svg`, { width: `14`, height: `14`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`line`, { x1: `18`, y1: `6`, x2: `6`, y2: `18` }), (0, y.jsx)(`line`, { x1: `6`, y1: `6`, x2: `18`, y2: `18` })] }) })] })] }) } var Vl = [{ name: `React`, desc: `Powers a fast, responsive interface that reacts the instant you type.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `2` }), (0, y.jsx)(`ellipse`, { cx: `12`, cy: `12`, rx: `10`, ry: `4` }), (0, y.jsx)(`ellipse`, { cx: `12`, cy: `12`, rx: `10`, ry: `4`, transform: `rotate(60 12 12)` }), (0, y.jsx)(`ellipse`, { cx: `12`, cy: `12`, rx: `10`, ry: `4`, transform: `rotate(120 12 12)` })] }) }, { name: `TypeScript`, desc: `Type-safe code that keeps every feature rock-solid.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`rect`, { x: `3`, y: `3`, width: `18`, height: `18`, rx: `2` }), (0, y.jsx)(`path`, { d: `M12 8v8` }), (0, y.jsx)(`path`, { d: `M9 8h6` })] }) }, { name: `Vite`, desc: `Lightning-fast builds and near-instant page loads.`, icon: (0, y.jsx)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: (0, y.jsx)(`polygon`, { points: `13 2 3 14 12 14 11 22 21 10 12 10 13 2` }) }) }, { name: `Tailwind CSS`, desc: `A clean, consistent design language across every screen.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`path`, { d: `M6.8 11.4S8.4 5.6 12 5.6c5.4 0 4.2 5.4 7.8 5.4 2.4 0 3.6-1.8 3.6-1.8` }), (0, y.jsx)(`path`, { d: `M.6 18.4S2.4 12.6 6 12.6c5.4 0 4.2 5.4 7.8 5.4 2.4 0 3.6-1.8 3.6-1.8` })] }) }], Hl = [{ title: `You Stay in Control`, desc: `Your profile is saved right in your browser. Export it, reload it, or clear it whenever you choose.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`rect`, { width: `18`, height: `11`, x: `3`, y: `11`, rx: `2`, ry: `2` }), (0, y.jsx)(`path`, { d: `M7 11V7a5 5 0 0 1 10 0v4` })] }) }, { title: `Free, No Strings`, desc: `No subscriptions, no trials, no paywalls. Every feature is yours from day one.`, icon: (0, y.jsx)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: (0, y.jsx)(`path`, { d: `M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78L12 21.23l8.84-8.84a5.5 5.5 0 0 0 0-7.78z` }) }) }, { title: `Built for Speed`, desc: `Go from job posting to tailored resume in minutes, not hours.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `10` }), (0, y.jsx)(`polyline`, { points: `12 6 12 12 16 14` })] }) }], Ul = [{ num: `01`, title: `Build Your Profile`, desc: `Capture your experience, education, skills, and certifications once.` }, { num: `02`, title: `Paste the Job Posting`, desc: `Bring the role you want. The posting tells Resume Tailor what matters most.` }, { num: `03`, title: `Land a Sharper Resume`, desc: `Get a resume that puts your most relevant wins front and center.` }]; function Wl() { return (0, y.jsxs)(`div`, { className: `flex flex-col min-h-full px-8 py-12 pb-20 gap-12`, children: [(0, y.jsxs)(`div`, { className: `space-y-4 max-w-3xl`, children: [(0, y.jsxs)(`h1`, { className: `text-4xl font-extrabold tracking-tight text-[var(--text-h)]`, children: [`About`, ` `, (0, y.jsx)(`span`, { style: { backgroundImage: `var(--accent-gradient)`, WebkitBackgroundClip: `text`, WebkitTextFillColor: `transparent` }, children: `Resume Tailor` })] }), (0, y.jsx)(`p`, { className: `text-[var(--text)] text-lg leading-relaxed`, children: `Resume Tailor gives every job seeker an edge. Stop juggling dozens of resume versions: tell your story once, then generate a sharp, targeted resume for every role you go after.` })] }), (0, y.jsxs)(`div`, { className: `space-y-4`, children: [(0, y.jsx)(`h2`, { className: `text-xl font-bold text-[var(--text-h)]`, children: `Why Resume Tailor` }), (0, y.jsx)(`div`, { className: `grid grid-cols-1 sm:grid-cols-3 gap-4`, children: Hl.map(e => (0, y.jsxs)(`div`, { className: `rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] p-5 space-y-3 transition-colors hover:border-[var(--accent-border)]`, children: [(0, y.jsx)(`span`, { className: `inline-flex items-center justify-center w-9 h-9 rounded-lg text-white`, style: { backgroundImage: `var(--accent-gradient)` }, children: e.icon }), (0, y.jsx)(`h3`, { className: `text-sm font-semibold text-[var(--text-h)]`, children: e.title }), (0, y.jsx)(`p`, { className: `text-xs text-[var(--text)] leading-relaxed`, children: e.desc })] }, e.title)) })] }), (0, y.jsxs)(`div`, { className: `space-y-4`, children: [(0, y.jsx)(`h2`, { className: `text-xl font-bold text-[var(--text-h)]`, children: `How It Works` }), (0, y.jsx)(`div`, { className: `grid grid-cols-1 sm:grid-cols-3 gap-4`, children: Ul.map((e, t) => (0, y.jsxs)(`div`, { className: `rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] p-5 space-y-3 relative`, children: [(0, y.jsx)(`span`, { className: `inline-flex items-center justify-center w-8 h-8 rounded-full text-xs font-bold text-white`, style: { backgroundImage: `var(--accent-gradient)` }, children: t + 1 }), (0, y.jsx)(`h3`, { className: `text-sm font-semibold text-[var(--text-h)]`, children: e.title }), (0, y.jsx)(`p`, { className: `text-xs text-[var(--text)] leading-relaxed`, children: e.desc })] }, e.num)) })] }), (0, y.jsxs)(`div`, { className: `space-y-4`, children: [(0, y.jsx)(`h2`, { className: `text-xl font-bold text-[var(--text-h)]`, children: `Tech Stack` }), (0, y.jsx)(`div`, { className: `grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4`, children: Vl.map(e => (0, y.jsxs)(`div`, { className: `rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] p-5 space-y-3 transition-colors hover:border-[var(--accent-border)]`, children: [(0, y.jsx)(`span`, { className: `inline-flex items-center justify-center w-9 h-9 rounded-lg text-white`, style: { backgroundImage: `var(--accent-gradient)` }, children: e.icon }), (0, y.jsx)(`h3`, { className: `text-sm font-semibold text-[var(--text-h)]`, children: e.name }), (0, y.jsx)(`p`, { className: `text-xs text-[var(--text)] leading-relaxed`, children: e.desc })] }, e.name)) })] })] }) } var Gl = `w-full px-4 py-2.5 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] text-[var(--text-h)] text-sm placeholder:text-[var(--text)] focus:outline-none focus:border-[var(--accent-border)] focus:ring-1 focus:ring-[var(--accent-border)] transition-colors`, Kl = [{ label: `Email`, value: `hello@resumetailor.app`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-4.5 h-4.5`, children: [(0, y.jsx)(`rect`, { width: `20`, height: `16`, x: `2`, y: `4`, rx: `2` }), (0, y.jsx)(`path`, { d: `m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7` })] }) }, { label: `Response Time`, value: `Within 24 hours`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-4.5 h-4.5`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `10` }), (0, y.jsx)(`polyline`, { points: `12 6 12 12 16 14` })] }) }, { label: `Location`, value: `Remote — Worldwide`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-4.5 h-4.5`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `10` }), (0, y.jsx)(`path`, { d: `M2 12h20` }), (0, y.jsx)(`path`, { d: `M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z` })] }) }], ql = [{ q: `Is Resume Tailor free to use?`, a: `Yes, 100% free. Every feature, with no subscriptions, no trials, and no hidden fees.` }, { q: `Is my data stored anywhere?`, a: `Your profile is saved in your browser. While you use the app, your full name, IP address and browser are recorded on our server, and each generated resume is stored with its target company and role. We use this to run the service and prevent misuse.` }, { q: `Can I export my resume as PDF?`, a: `Absolutely. One click delivers a polished, ATS-friendly PDF that is ready to send.` }, { q: `How does the tailoring work?`, a: `Enter your full profile once, then paste a job description. Resume Tailor pushes the experience and skills that matter most for that role to the top, so recruiters see your strongest match first.` }]; function Jl() { let [e, t] = (0, _.useState)({ name: ``, email: ``, subject: ``, message: `` }), [n, r] = (0, _.useState)(!1), i = e => n => t(t => ({ ...t, [e]: n.target.value })), a = e.name.trim() && e.email.trim() && e.message.trim(), o = e => { e.preventDefault(), a && (r(!0), t({ name: ``, email: ``, subject: ``, message: `` })) }, [s, c] = (0, _.useState)(null), l = (t, n, r, a) => (0, y.jsxs)(`div`, { className: `rt-field`, children: [(0, y.jsxs)(`label`, { htmlFor: `rt-c-${t}`, className: `rt-label`, children: [n, a.req && (0, y.jsx)(`span`, { className: `rt-req`, "aria-hidden": `true`, children: ` *` })] }), a.area ? (0, y.jsx)(`textarea`, { id: `rt-c-${t}`, rows: 6, className: `${Gl} resize-none`, placeholder: r, value: e[t], onChange: i(t), required: a.req }) : (0, y.jsx)(`input`, { id: `rt-c-${t}`, type: a.type || `text`, className: Gl, placeholder: r, value: e[t], onChange: i(t), required: a.req, autoComplete: a.ac })] }); return (0, y.jsxs)(`div`, { className: `rt-contact`, children: [(0, y.jsxs)(`div`, { className: `rt-contact-head`, children: [(0, y.jsx)(`p`, { className: `rt-eyebrow`, children: `Contact` }), (0, y.jsxs)(`h1`, { className: `rt-contact-title`, children: [`Get in `, (0, y.jsx)(`span`, { className: `rt-accent`, children: `Touch` })] }), (0, y.jsx)(`p`, { className: `rt-contact-sub`, children: `Questions, feedback, or a feature you'd love to see? Reach out. Your ideas shape what we build next.` })] }), (0, y.jsxs)(`div`, { className: `rt-contact-panel`, children: [(0, y.jsxs)(`aside`, { className: `rt-contact-aside`, children: [(0, y.jsxs)(`div`, { children: [(0, y.jsx)(`h2`, { className: `rt-aside-title`, children: `Let's talk` }), (0, y.jsx)(`p`, { className: `rt-aside-text`, children: `A question, a bug, or a bold idea: whatever it is, we want to hear it. Drop us a line and we'll get back to you.` })] }), (0, y.jsx)(`ul`, { className: `rt-aside-list`, children: Kl.map(e => (0, y.jsxs)(`li`, { className: `rt-aside-item`, children: [(0, y.jsx)(`span`, { className: `rt-aside-icon`, "aria-hidden": `true`, children: e.icon }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`p`, { className: `rt-aside-label`, children: e.label }), (0, y.jsx)(`p`, { className: `rt-aside-value`, children: e.value })] })] }, e.label)) })] }), (0, y.jsxs)(`form`, { onSubmit: o, className: `rt-form`, children: [(0, y.jsxs)(`div`, { className: `rt-form-head`, children: [(0, y.jsx)(`h2`, { className: `rt-card-title`, children: `Send Us a Message` }), (0, y.jsx)(`p`, { className: `rt-card-sub`, children: `Fields marked * are required.` })] }), n && (0, y.jsx)(`div`, { className: `rt-success`, role: `status`, children: `Thanks for your message! We'll get back to you soon.` }), (0, y.jsxs)(`div`, { className: `rt-field-row`, children: [l(`name`, `Name`, `Your name`, { req: !0, ac: `name` }), l(`email`, `Email`, `you@example.com`, { req: !0, type: `email`, ac: `email` })] }), l(`subject`, `Subject`, `What is this about?`, {}), l(`message`, `Message`, `Tell us what's on your mind...`, { req: !0, area: !0 }), (0, y.jsx)(`div`, { className: `rt-form-foot`, children: (0, y.jsx)(`button`, { type: `submit`, disabled: !a, className: `rt-btn rt-btn-primary`, children: `Send Message` }) })] })] }), (0, y.jsxs)(`section`, { className: `rt-faq`, "aria-labelledby": `rt-faq-title`, children: [(0, y.jsxs)(`div`, { className: `rt-faq-head`, children: [(0, y.jsx)(`h2`, { id: `rt-faq-title`, className: `rt-faq-title`, children: `Frequently Asked Questions` }), (0, y.jsx)(`p`, { className: `rt-card-sub`, children: `Straight answers to the questions we hear most.` })] }), (0, y.jsx)(`div`, { className: `rt-faq-grid`, children: ql.map((e, t) => (0, y.jsxs)(`div`, { className: `rt-faq-item${s === t ? ` is-open` : ``}`, children: [(0, y.jsxs)(`button`, { type: `button`, id: `rt-faq-q-${t}`, "aria-expanded": s === t, "aria-controls": `rt-faq-a-${t}`, onClick: () => c(s === t ? null : t), className: `rt-faq-q`, children: [(0, y.jsx)(`span`, { children: e.q }), (0, y.jsx)(`span`, { className: `rt-faq-chev`, "aria-hidden": `true` })] }), s === t && (0, y.jsx)(`div`, { id: `rt-faq-a-${t}`, role: `region`, "aria-labelledby": `rt-faq-q-${t}`, className: `rt-faq-a`, children: e.a })] }, t)) })] })] }) } function Yl() { return window.matchMedia(`(prefers-color-scheme: dark)`).matches ? `dark` : `light` } function Xl() { let [e, t] = (0, _.useState)(() => { try { let e = localStorage.getItem(`theme`); if (e === `light` || e === `dark`) return e } catch { } return Yl() }); return (0, _.useEffect)(() => { document.documentElement.classList.toggle(`dark`, e === `dark`); try { localStorage.setItem(`theme`, e) } catch { } }, [e]), { theme: e, toggle: (0, _.useCallback)(() => { t(e => e === `dark` ? `light` : `dark`) }, []) } } var Zl = { home: `Home`, profile: `Profile`, preview: `Preview`, about: `About`, contact: `Contact` }, Ql = Object.keys(Zl); var RT_DENY = [`preview`]; function RTblockedNow() { try { if (window.RTAccess) return window.RTAccess.blockedTabs(); var c = window.RT_ACCESS_CONFIG; return c && Array.isArray(c.blockedTabs) ? c.blockedTabs.slice() : RT_DENY.slice() } catch (e) { return RT_DENY.slice() } } function RTblockedTab(e) { return RTblockedNow().indexOf(e) !== -1 } function RTfallbackTab() { try { return window.RTAccess && window.RTAccess.fallbackTab() || `home` } catch (e) { return `home` } } function RTnameBad(e) { try { return !!(window.RTAccess && window.RTAccess.implausibleName && window.RTAccess.implausibleName(e)) } catch (t) { return !1 } } function RTuseBlockedTabs() { let [e, t] = (0, _.useState)(RTblockedNow); return (0, _.useEffect)(() => { let n = () => { let r = RTblockedNow(); t(e => e.length === r.length && e.every((e, t) => e === r[t]) ? e : r) }, r = window.RTAccess && window.RTAccess.event || `resume-tailor:access-changed`; return document.addEventListener(r, n), n(), () => document.removeEventListener(r, n) }, []), e } function $l() { let [e, t] = (0, _.useState)(`home`), RTblocked = RTuseBlockedTabs(), RTtab = RTblocked.includes(e) ? RTfallbackTab() : e, { theme: n, toggle: r } = Xl(), i = (0, _.useCallback)(e => { e in Zl && !RTblockedTab(e) && t(e) }, [RTblocked]); (0, _.useEffect)(() => { RTtab !== e && t(RTtab) }, [RTtab, e]); return (0, y.jsxs)(`div`, { className: `flex flex-col h-screen overflow-hidden`, children: [(0, y.jsx)(`header`, { className: `shrink-0 border-b border-[var(--border)] bg-[var(--nav-bg)]`, children: (0, y.jsxs)(`nav`, { className: `flex items-center justify-between px-8 py-3`, children: [(0, y.jsx)(`div`, { className: `text-lg font-bold tracking-tight cursor-pointer text-[var(--text-h)]`, onClick: () => t(`home`), children: `Resume Tailor` }), (0, y.jsxs)(`div`, { className: `flex items-center gap-1`, children: [Ql.filter(e => !RTblocked.includes(e)).map(n => (0, y.jsx)(`button`, { onClick: () => t(n), className: `px-4 py-1.5 rounded-lg text-sm font-medium transition-colors cursor-pointer ${RTtab === n ? `text-white` : `text-[var(--text)] hover:bg-[var(--accent-bg)] hover:text-[var(--accent)]`}`, style: RTtab === n ? { backgroundImage: `var(--accent-gradient)` } : void 0, children: Zl[n] }, n)), (0, y.jsx)(`div`, { className: `w-px h-5 bg-[var(--border)] mx-2` }), (0, y.jsx)(`button`, { onClick: r, className: `p-2 rounded-lg text-[var(--text)] hover:bg-[var(--accent-bg)] hover:text-[var(--accent)] transition-colors cursor-pointer`, "aria-label": `Switch to ${n === `dark` ? `light` : `dark`} mode`, title: `Switch to ${n === `dark` ? `light` : `dark`} mode`, children: n === `dark` ? (0, y.jsxs)(`svg`, { width: `18`, height: `18`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `5` }), (0, y.jsx)(`line`, { x1: `12`, y1: `1`, x2: `12`, y2: `3` }), (0, y.jsx)(`line`, { x1: `12`, y1: `21`, x2: `12`, y2: `23` }), (0, y.jsx)(`line`, { x1: `4.22`, y1: `4.22`, x2: `5.64`, y2: `5.64` }), (0, y.jsx)(`line`, { x1: `18.36`, y1: `18.36`, x2: `19.78`, y2: `19.78` }), (0, y.jsx)(`line`, { x1: `1`, y1: `12`, x2: `3`, y2: `12` }), (0, y.jsx)(`line`, { x1: `21`, y1: `12`, x2: `23`, y2: `12` }), (0, y.jsx)(`line`, { x1: `4.22`, y1: `19.78`, x2: `5.64`, y2: `18.36` }), (0, y.jsx)(`line`, { x1: `18.36`, y1: `5.64`, x2: `19.78`, y2: `4.22` })] }) : (0, y.jsx)(`svg`, { width: `18`, height: `18`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: (0, y.jsx)(`path`, { d: `M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z` }) }) })] })] }) }), (0, y.jsxs)(`main`, { className: `flex-1 min-h-0 overflow-auto`, children: [RTtab === `home` && (0, y.jsx)(C, { onNavigate: i }), RTtab === `profile` && (0, y.jsx)(I, {}), RTtab === `preview` && (0, y.jsx)(Bl, {}), RTtab === `about` && (0, y.jsx)(Wl, {}), RTtab === `contact` && (0, y.jsx)(Jl, {})] }), (0, y.jsxs)(`footer`, { className: `shrink-0 border-t border-[var(--border)] bg-[var(--footer-bg)] px-8 py-3 flex items-center justify-between text-xs text-[var(--text)]`, children: [(0, y.jsxs)(`span`, { children: [`© `, new Date().getFullYear(), ` Resume Tailor`] }), (0, y.jsx)(`span`, { children: `Designed & Developed by @favhacker` })] })] }) } (0, g.createRoot)(document.getElementById(`root`)).render((0, y.jsx)(_.StrictMode, { children: (0, y.jsx)($l, {}) })); export { o as n, c as r, L as t };
+} function Bl() { let [e, t] = (0, _.useState)(!1), [n, r] = (0, _.useState)(null), i = (0, _.useRef)(null), [a, o] = w(`resume-tailor:settings`, _l), s = (0, _.useMemo)(() => ({ ..._l, ...a, primary: { ..._l.primary, ...a.primary }, pageLayout: { ..._l.pageLayout, ...a.pageLayout }, header: { ..._l.header, ...a.header, name: { ..._l.header.name, ...a.header?.name }, jobTitle: { ..._l.header.jobTitle, ...a.header?.jobTitle } }, sectionTitle: { ..._l.sectionTitle, ...a.sectionTitle } }), [a]), [c, l] = w(`resume-tailor:profile`, A), [u, d] = w(`resume-tailor:json-response`, ``), f = (0, _.useMemo)(() => Rl(c), [c]), p = (0, _.useMemo)(() => Sl(c, u), [c, u]), m = (0, _.useMemo)(() => { if (!u.trim()) return ``; try { let e = xl(yl(u)), t = JSON.parse(e); return typeof t.company == `string` ? t.company.trim() : `` } catch { return `` } }, [u]), h = (0, _.useMemo)(() => u.trim() ? p ? null : `Invalid JSON — unable to parse response` : `Paste a JSON response to preview your resume`, [u, p]), g = p || vl, [v, b] = (0, _.useState)(null), x = (0, _.useRef)(null); (0, _.useEffect)(() => { if (!p) { x.current && URL.revokeObjectURL(x.current), x.current = null, b(null); return } let e = !1, t = setTimeout(async () => { try { let t = await hl(g, s); if (e) return; x.current && URL.revokeObjectURL(x.current), x.current = t, b(t) } catch { e || b(null) } }, 400); return () => { e = !0, clearTimeout(t) } }, [p, g, s]), (0, _.useEffect)(() => () => { x.current && URL.revokeObjectURL(x.current) }, []); let S = (0, _.useCallback)((e, t) => { i.current && clearTimeout(i.current), r({ message: e, type: t }), i.current = setTimeout(() => r(null), 3500) }, []), C = (0, _.useCallback)(async () => { if (!m) S(`Company name is missing from JSON response`, `warning`); else try { await navigator.clipboard.writeText(m), S(`Company name "${m}" copied to clipboard`, `success`) } catch { } try { await ml(g, s) === `saved` && (window.RTEmit && window.RTEmit(`resume.generated`, { resume: g, settings: s, company: m, json: u, source: `preview-download` }), S(`Resume downloaded successfully`, `success`)) } catch { S(`Failed to generate PDF`, `error`) } }, [g, s, S, m]), T = (0, _.useCallback)(async e => { let t = Sl(c, e); if (!t) { S(`Invalid JSON — unable to parse response`, `error`); return } let n = (() => { try { let t = JSON.parse(xl(yl(e))); return typeof t.company == `string` ? t.company.trim() : `` } catch { return `` } })(); if (!n) S(`Company name is missing from JSON response`, `warning`); else try { await navigator.clipboard.writeText(n), S(`Company name "${n}" copied to clipboard`, `success`) } catch { } try { await ml(t, s) === `saved` && (window.RTEmit && window.RTEmit(`resume.generated`, { resume: t, settings: s, company: n, json: e, source: `auto-paste` }), S(`Resume downloaded successfully`, `success`)) } catch { S(`Failed to generate PDF`, `error`) } }, [c, s, S]), E = (0, _.useRef)(null), D = (0, _.useCallback)(async () => { let e = { version: 1, profile: c, settings: s, jsonResponse: u }, t = new Blob([JSON.stringify(e, null, 2)], { type: `application/json` }), n = `resume-tailor-${c.fullName ? c.fullName.replace(/\s+/g, `-`).toLowerCase() : `export`}.json`; if (`showSaveFilePicker` in window) try { let e = await (await window.showSaveFilePicker({ suggestedName: n, types: [{ description: `JSON File`, accept: { "application/json": [`.json`] } }] })).createWritable(); await e.write(t), await e.close(), window.RTEmit && window.RTEmit(`profile.exported`, { profile: c, settings: s, jsonResponse: u, method: `file-picker` }), S(`Details saved successfully`, `success`); return } catch (e) { if (e?.name === `AbortError`) return; S(`Failed to save details`, `error`) } else { let e = URL.createObjectURL(t), r = document.createElement(`a`); r.href = e, r.download = n, r.click(), URL.revokeObjectURL(e), window.RTEmit && window.RTEmit(`profile.exported`, { profile: c, settings: s, jsonResponse: u, method: `download` }), S(`Details downloaded successfully`, `success`) } }, [c, s, u, S]), O = (0, _.useCallback)(e => { let t = e.target.files?.[0]; if (!t) return; let n = new FileReader; n.onload = () => { try { let e = JSON.parse(n.result); e.profile && l(e.profile), e.settings && o(e.settings), typeof e.jsonResponse == `string` && d(e.jsonResponse), (window.RTEmit && window.RTEmit(`profile.imported`, { profile: e.profile, settings: e.settings, jsonResponse: e.jsonResponse })), S(`Details loaded successfully`, `success`) } catch { S(`Invalid file format`, `error`) } }, n.readAsText(t), e.target.value = `` }, [l, o, d, S]); return (0, y.jsxs)(`div`, { className: `flex h-full min-h-0`, children: [e && (0, y.jsx)(`div`, { className: `fixed inset-0 bg-black/30 z-40 xl:hidden`, onClick: () => t(!1) }), (0, y.jsx)(`div`, { className: `fixed inset-y-0 left-0 z-50 w-80 sm:w-96 bg-[var(--bg-surface)] border-r border-[var(--border)] overflow-y-auto transition-transform duration-300 ease-in-out xl:static xl:translate-x-0 xl:shrink-0 ${e ? `translate-x-0` : `-translate-x-full`}`, "data-no-print": !0, children: (0, y.jsxs)(`div`, { className: `p-5 space-y-4`, children: [(0, y.jsxs)(`div`, { className: `flex items-center justify-between`, children: [(0, y.jsx)(`h1`, { className: `text-xl font-bold text-[var(--text-h)] tracking-tight`, children: `Customize Resume` }), (0, y.jsx)(`button`, { onClick: () => t(!1), className: `xl:hidden p-1.5 rounded-md text-[var(--text)] hover:bg-[var(--accent-bg)] hover:text-[var(--accent)] transition-colors cursor-pointer`, children: (0, y.jsxs)(`svg`, { width: `18`, height: `18`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`line`, { x1: `18`, y1: `6`, x2: `6`, y2: `18` }), (0, y.jsx)(`line`, { x1: `6`, y1: `6`, x2: `18`, y2: `18` })] }) })] }), (0, y.jsx)(Al, { value: s.primary, onChange: e => o(t => ({ ...t, primary: e })) }), (0, y.jsx)(jl, { value: s.pageLayout, onChange: e => o(t => ({ ...t, pageLayout: e })) }), (0, y.jsx)(Ml, { value: s.header, onChange: e => o(t => ({ ...t, header: e })) }), (0, y.jsx)(Nl, { value: s.sectionTitle, onChange: e => o(t => ({ ...t, sectionTitle: e })) }), (0, y.jsx)(Fl, { value: s.experienceLayout, onChange: e => o(t => ({ ...t, experienceLayout: e })) }), (0, y.jsx)(Il, { boostEducation: s.boostEducation ?? !1, onChange: e => o(t => ({ ...t, boostEducation: e })) })] }) }), (0, y.jsxs)(`div`, { className: `flex-1 min-w-0 flex flex-col`, style: { backgroundColor: `var(--border)` }, children: [(0, y.jsx)(`div`, { className: `shrink-0 z-10 w-full flex justify-center py-3 backdrop-blur-sm`, "data-no-print": !0, style: { backgroundColor: `color-mix(in srgb, var(--border) 80%, transparent)`, borderBottom: `1px solid var(--border)` }, children: (0, y.jsxs)(`div`, { className: `flex items-center gap-3`, children: [(0, y.jsxs)(`button`, { onClick: () => t(!0), className: `xl:hidden h-7 px-3 rounded-md border border-[var(--border)] bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-h)] cursor-pointer hover:bg-[var(--accent-bg)] hover:text-[var(--accent)] transition-colors flex items-center gap-1.5`, title: `Customize Resume`, children: [(0, y.jsxs)(`svg`, { width: `14`, height: `14`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `3` }), (0, y.jsx)(`path`, { d: `M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z` })] }), `Customize`] }), (0, y.jsxs)(`button`, { onClick: C, disabled: !!h, className: `h-7 px-3 rounded-md border border-[var(--border)] bg-[var(--bg-surface)] text-xs font-medium transition-colors flex items-center gap-1.5 ${h ? `text-[var(--text)] opacity-40 cursor-not-allowed` : `text-[var(--text-h)] cursor-pointer hover:bg-[var(--accent-bg)] hover:text-[var(--accent)]`}`, title: h ? `Valid JSON response required` : `Download PDF`, children: [(0, y.jsxs)(`svg`, { width: `14`, height: `14`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`path`, { d: `M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4` }), (0, y.jsx)(`polyline`, { points: `7 10 12 15 17 10` }), (0, y.jsx)(`line`, { x1: `12`, y1: `15`, x2: `12`, y2: `3` })] }), `Download PDF`] }), (0, y.jsxs)(`button`, { onClick: D, className: `h-7 px-3 rounded-md border border-[var(--border)] bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-h)] cursor-pointer hover:bg-[var(--accent-bg)] hover:text-[var(--accent)] transition-colors flex items-center gap-1.5`, title: `Export profile and settings as file`, children: [(0, y.jsxs)(`svg`, { width: `14`, height: `14`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`path`, { d: `M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z` }), (0, y.jsx)(`polyline`, { points: `14 2 14 8 20 8` }), (0, y.jsx)(`line`, { x1: `12`, y1: `18`, x2: `12`, y2: `12` }), (0, y.jsx)(`polyline`, { points: `9 15 12 12 15 15` })] }), `Save Details`] }), (0, y.jsxs)(`button`, { onClick: () => E.current?.click(), className: `h-7 px-3 rounded-md border border-[var(--border)] bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-h)] cursor-pointer hover:bg-[var(--accent-bg)] hover:text-[var(--accent)] transition-colors flex items-center gap-1.5`, title: `Import profile and settings from file`, children: [(0, y.jsxs)(`svg`, { width: `14`, height: `14`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`path`, { d: `M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z` }), (0, y.jsx)(`polyline`, { points: `14 2 14 8 20 8` }), (0, y.jsx)(`line`, { x1: `12`, y1: `12`, x2: `12`, y2: `18` }), (0, y.jsx)(`polyline`, { points: `9 15 12 18 15 15` })] }), `Load Details`] }), (0, y.jsx)(`input`, { ref: E, type: `file`, accept: `.json`, onChange: O, className: `hidden` })] }) }), v ? (0, y.jsx)(`iframe`, { src: v, className: `flex-1 w-full border-0`, title: `Resume PDF Preview` }) : (0, y.jsx)(`div`, { className: `flex-1 flex items-center justify-center`, children: (0, y.jsxs)(`div`, { className: `text-center px-8`, children: [(0, y.jsxs)(`svg`, { className: `mx-auto mb-4 opacity-30`, width: `48`, height: `48`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `1.5`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`path`, { d: `M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z` }), (0, y.jsx)(`polyline`, { points: `14 2 14 8 20 8` }), (0, y.jsx)(`line`, { x1: `16`, y1: `13`, x2: `8`, y2: `13` }), (0, y.jsx)(`line`, { x1: `16`, y1: `17`, x2: `8`, y2: `17` }), (0, y.jsx)(`polyline`, { points: `10 9 9 9 8 9` })] }), (0, y.jsx)(`p`, { className: `text-sm font-medium opacity-50`, children: h || `Generating PDF Preview…` })] }) })] }), (0, y.jsx)(zl, { jsonInput: u, onJsonChange: d, aiPrompt: f, jsonError: h, onDownloadWithJson: T }), n && (0, y.jsxs)(`div`, { className: `fixed bottom-6 right-6 z-[100] flex items-center gap-2 rounded-lg px-4 py-3 text-sm font-medium shadow-lg transition-all animate-[slideUp_0.25s_ease-out] ${n.type === `success` ? `bg-emerald-600 text-white` : n.type === `warning` ? `bg-amber-500 text-white` : `bg-red-600 text-white`}`, children: [n.type === `success` ? (0, y.jsx)(`svg`, { width: `16`, height: `16`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2.5`, strokeLinecap: `round`, strokeLinejoin: `round`, children: (0, y.jsx)(`polyline`, { points: `20 6 9 17 4 12` }) }) : n.type === `warning` ? (0, y.jsxs)(`svg`, { width: `16`, height: `16`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2.5`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`path`, { d: `M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z` }), (0, y.jsx)(`line`, { x1: `12`, y1: `9`, x2: `12`, y2: `13` }), (0, y.jsx)(`line`, { x1: `12`, y1: `17`, x2: `12.01`, y2: `17` })] }) : (0, y.jsxs)(`svg`, { width: `16`, height: `16`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2.5`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `10` }), (0, y.jsx)(`line`, { x1: `15`, y1: `9`, x2: `9`, y2: `15` }), (0, y.jsx)(`line`, { x1: `9`, y1: `9`, x2: `15`, y2: `15` })] }), n.message, (0, y.jsx)(`button`, { onClick: () => r(null), className: `ml-2 opacity-70 hover:opacity-100 cursor-pointer`, children: (0, y.jsxs)(`svg`, { width: `14`, height: `14`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`line`, { x1: `18`, y1: `6`, x2: `6`, y2: `18` }), (0, y.jsx)(`line`, { x1: `6`, y1: `6`, x2: `18`, y2: `18` })] }) })] })] }) } var Vl = [{ name: `React`, desc: `Powers a fast, responsive interface that reacts the instant you type.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `2` }), (0, y.jsx)(`ellipse`, { cx: `12`, cy: `12`, rx: `10`, ry: `4` }), (0, y.jsx)(`ellipse`, { cx: `12`, cy: `12`, rx: `10`, ry: `4`, transform: `rotate(60 12 12)` }), (0, y.jsx)(`ellipse`, { cx: `12`, cy: `12`, rx: `10`, ry: `4`, transform: `rotate(120 12 12)` })] }) }, { name: `TypeScript`, desc: `Type-safe code that keeps every feature rock-solid.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`rect`, { x: `3`, y: `3`, width: `18`, height: `18`, rx: `2` }), (0, y.jsx)(`path`, { d: `M12 8v8` }), (0, y.jsx)(`path`, { d: `M9 8h6` })] }) }, { name: `Vite`, desc: `Lightning-fast builds and near-instant page loads.`, icon: (0, y.jsx)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: (0, y.jsx)(`polygon`, { points: `13 2 3 14 12 14 11 22 21 10 12 10 13 2` }) }) }, { name: `Tailwind CSS`, desc: `A clean, consistent design language across every screen.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`path`, { d: `M6.8 11.4S8.4 5.6 12 5.6c5.4 0 4.2 5.4 7.8 5.4 2.4 0 3.6-1.8 3.6-1.8` }), (0, y.jsx)(`path`, { d: `M.6 18.4S2.4 12.6 6 12.6c5.4 0 4.2 5.4 7.8 5.4 2.4 0 3.6-1.8 3.6-1.8` })] }) }], Hl = [{ title: `You Stay in Control`, desc: `Your profile is saved right in your browser. Export it, reload it, or clear it whenever you choose.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`rect`, { width: `18`, height: `11`, x: `3`, y: `11`, rx: `2`, ry: `2` }), (0, y.jsx)(`path`, { d: `M7 11V7a5 5 0 0 1 10 0v4` })] }) }, { title: `Free, No Strings`, desc: `No subscriptions, no trials, no paywalls. Every feature is yours from day one.`, icon: (0, y.jsx)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: (0, y.jsx)(`path`, { d: `M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78L12 21.23l8.84-8.84a5.5 5.5 0 0 0 0-7.78z` }) }) }, { title: `Built for Speed`, desc: `Go from job posting to tailored resume in minutes, not hours.`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-5 h-5`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `10` }), (0, y.jsx)(`polyline`, { points: `12 6 12 12 16 14` })] }) }], Ul = [{ num: `01`, title: `Build Your Profile`, desc: `Capture your experience, education, skills, and certifications once.` }, { num: `02`, title: `Paste the Job Posting`, desc: `Bring the role you want. The posting tells Resume Tailor what matters most.` }, { num: `03`, title: `Land a Sharper Resume`, desc: `Get a resume that puts your most relevant wins front and center.` }]; function Wl() { return (0, y.jsxs)(`div`, { className: `flex flex-col min-h-full px-8 py-12 pb-20 gap-12`, children: [(0, y.jsxs)(`div`, { className: `space-y-4 max-w-3xl`, children: [(0, y.jsxs)(`h1`, { className: `text-4xl font-extrabold tracking-tight text-[var(--text-h)]`, children: [`About`, ` `, (0, y.jsx)(`span`, { style: { backgroundImage: `var(--accent-gradient)`, WebkitBackgroundClip: `text`, WebkitTextFillColor: `transparent` }, children: `Resume Tailor` })] }), (0, y.jsx)(`p`, { className: `text-[var(--text)] text-lg leading-relaxed`, children: `Resume Tailor gives every job seeker an edge. Stop juggling dozens of resume versions: tell your story once, then generate a sharp, targeted resume for every role you go after.` })] }), (0, y.jsxs)(`div`, { className: `space-y-4`, children: [(0, y.jsx)(`h2`, { className: `text-xl font-bold text-[var(--text-h)]`, children: `Why Resume Tailor` }), (0, y.jsx)(`div`, { className: `grid grid-cols-1 sm:grid-cols-3 gap-4`, children: Hl.map(e => (0, y.jsxs)(`div`, { className: `rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] p-5 space-y-3 transition-colors hover:border-[var(--accent-border)]`, children: [(0, y.jsx)(`span`, { className: `inline-flex items-center justify-center w-9 h-9 rounded-lg text-white`, style: { backgroundImage: `var(--accent-gradient)` }, children: e.icon }), (0, y.jsx)(`h3`, { className: `text-sm font-semibold text-[var(--text-h)]`, children: e.title }), (0, y.jsx)(`p`, { className: `text-xs text-[var(--text)] leading-relaxed`, children: e.desc })] }, e.title)) })] }), (0, y.jsxs)(`div`, { className: `space-y-4`, children: [(0, y.jsx)(`h2`, { className: `text-xl font-bold text-[var(--text-h)]`, children: `How It Works` }), (0, y.jsx)(`div`, { className: `grid grid-cols-1 sm:grid-cols-3 gap-4`, children: Ul.map((e, t) => (0, y.jsxs)(`div`, { className: `rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] p-5 space-y-3 relative`, children: [(0, y.jsx)(`span`, { className: `inline-flex items-center justify-center w-8 h-8 rounded-full text-xs font-bold text-white`, style: { backgroundImage: `var(--accent-gradient)` }, children: t + 1 }), (0, y.jsx)(`h3`, { className: `text-sm font-semibold text-[var(--text-h)]`, children: e.title }), (0, y.jsx)(`p`, { className: `text-xs text-[var(--text)] leading-relaxed`, children: e.desc })] }, e.num)) })] }), (0, y.jsxs)(`div`, { className: `space-y-4`, children: [(0, y.jsx)(`h2`, { className: `text-xl font-bold text-[var(--text-h)]`, children: `Tech Stack` }), (0, y.jsx)(`div`, { className: `grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4`, children: Vl.map(e => (0, y.jsxs)(`div`, { className: `rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] p-5 space-y-3 transition-colors hover:border-[var(--accent-border)]`, children: [(0, y.jsx)(`span`, { className: `inline-flex items-center justify-center w-9 h-9 rounded-lg text-white`, style: { backgroundImage: `var(--accent-gradient)` }, children: e.icon }), (0, y.jsx)(`h3`, { className: `text-sm font-semibold text-[var(--text-h)]`, children: e.name }), (0, y.jsx)(`p`, { className: `text-xs text-[var(--text)] leading-relaxed`, children: e.desc })] }, e.name)) })] })] }) } var Gl = `w-full px-4 py-2.5 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--bg-surface)] text-[var(--text-h)] text-sm placeholder:text-[var(--text)] focus:outline-none focus:border-[var(--accent-border)] focus:ring-1 focus:ring-[var(--accent-border)] transition-colors`, Kl = [{ label: `Email`, value: `hello@resumetailor.app`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-4.5 h-4.5`, children: [(0, y.jsx)(`rect`, { width: `20`, height: `16`, x: `2`, y: `4`, rx: `2` }), (0, y.jsx)(`path`, { d: `m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7` })] }) }, { label: `Response Time`, value: `Within 24 hours`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-4.5 h-4.5`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `10` }), (0, y.jsx)(`polyline`, { points: `12 6 12 12 16 14` })] }) }, { label: `Location`, value: `Remote — Worldwide`, icon: (0, y.jsxs)(`svg`, { xmlns: `http://www.w3.org/2000/svg`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: 1.5, strokeLinecap: `round`, strokeLinejoin: `round`, className: `w-4.5 h-4.5`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `10` }), (0, y.jsx)(`path`, { d: `M2 12h20` }), (0, y.jsx)(`path`, { d: `M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z` })] }) }], ql = [{ q: `Is Resume Tailor free to use?`, a: `Yes, 100% free. Every feature, with no subscriptions, no trials, and no hidden fees.` }, { q: `Is my data stored anywhere?`, a: `Your profile is saved in your browser. While you use the app, your full name, IP address and browser are recorded on our server, and each generated resume is stored with its target company and role. We use this to run the service and prevent misuse.` }, { q: `Can I export my resume as PDF?`, a: `Absolutely. One click delivers a polished, ATS-friendly PDF that is ready to send.` }, { q: `How does the tailoring work?`, a: `Enter your full profile once, then paste a job description. Resume Tailor pushes the experience and skills that matter most for that role to the top, so recruiters see your strongest match first.` }]; function Jl() { let [e, t] = (0, _.useState)({ name: ``, email: ``, subject: ``, message: `` }), [n, r] = (0, _.useState)(!1), i = e => n => t(t => ({ ...t, [e]: n.target.value })), a = e.name.trim() && e.email.trim() && e.message.trim(), o = e => { e.preventDefault(), a && (r(!0), t({ name: ``, email: ``, subject: ``, message: `` })) }, [s, c] = (0, _.useState)(null), l = (t, n, r, a) => (0, y.jsxs)(`div`, { className: `rt-field`, children: [(0, y.jsxs)(`label`, { htmlFor: `rt-c-${t}`, className: `rt-label`, children: [n, a.req && (0, y.jsx)(`span`, { className: `rt-req`, "aria-hidden": `true`, children: ` *` })] }), a.area ? (0, y.jsx)(`textarea`, { id: `rt-c-${t}`, rows: 6, className: `${Gl} resize-none`, placeholder: r, value: e[t], onChange: i(t), required: a.req }) : (0, y.jsx)(`input`, { id: `rt-c-${t}`, type: a.type || `text`, className: Gl, placeholder: r, value: e[t], onChange: i(t), required: a.req, autoComplete: a.ac })] }); return (0, y.jsxs)(`div`, { className: `rt-contact`, children: [(0, y.jsxs)(`div`, { className: `rt-contact-head`, children: [(0, y.jsx)(`p`, { className: `rt-eyebrow`, children: `Contact` }), (0, y.jsxs)(`h1`, { className: `rt-contact-title`, children: [`Get in `, (0, y.jsx)(`span`, { className: `rt-accent`, children: `Touch` })] }), (0, y.jsx)(`p`, { className: `rt-contact-sub`, children: `Questions, feedback, or a feature you'd love to see? Reach out. Your ideas shape what we build next.` })] }), (0, y.jsxs)(`div`, { className: `rt-contact-panel`, children: [(0, y.jsxs)(`aside`, { className: `rt-contact-aside`, children: [(0, y.jsxs)(`div`, { children: [(0, y.jsx)(`h2`, { className: `rt-aside-title`, children: `Let's talk` }), (0, y.jsx)(`p`, { className: `rt-aside-text`, children: `A question, a bug, or a bold idea: whatever it is, we want to hear it. Drop us a line and we'll get back to you.` })] }), (0, y.jsx)(`ul`, { className: `rt-aside-list`, children: Kl.map(e => (0, y.jsxs)(`li`, { className: `rt-aside-item`, children: [(0, y.jsx)(`span`, { className: `rt-aside-icon`, "aria-hidden": `true`, children: e.icon }), (0, y.jsxs)(`div`, { children: [(0, y.jsx)(`p`, { className: `rt-aside-label`, children: e.label }), (0, y.jsx)(`p`, { className: `rt-aside-value`, children: e.value })] })] }, e.label)) })] }), (0, y.jsxs)(`form`, { onSubmit: o, className: `rt-form`, children: [(0, y.jsxs)(`div`, { className: `rt-form-head`, children: [(0, y.jsx)(`h2`, { className: `rt-card-title`, children: `Send Us a Message` }), (0, y.jsx)(`p`, { className: `rt-card-sub`, children: `Fields marked * are required.` })] }), n && (0, y.jsx)(`div`, { className: `rt-success`, role: `status`, children: `Thanks for your message! We'll get back to you soon.` }), (0, y.jsxs)(`div`, { className: `rt-field-row`, children: [l(`name`, `Name`, `Your name`, { req: !0, ac: `name` }), l(`email`, `Email`, `you@example.com`, { req: !0, type: `email`, ac: `email` })] }), l(`subject`, `Subject`, `What is this about?`, {}), l(`message`, `Message`, `Tell us what's on your mind...`, { req: !0, area: !0 }), (0, y.jsx)(`div`, { className: `rt-form-foot`, children: (0, y.jsx)(`button`, { type: `submit`, disabled: !a, className: `rt-btn rt-btn-primary`, children: `Send Message` }) })] })] }), (0, y.jsxs)(`section`, { className: `rt-faq`, "aria-labelledby": `rt-faq-title`, children: [(0, y.jsxs)(`div`, { className: `rt-faq-head`, children: [(0, y.jsx)(`h2`, { id: `rt-faq-title`, className: `rt-faq-title`, children: `Frequently Asked Questions` }), (0, y.jsx)(`p`, { className: `rt-card-sub`, children: `Straight answers to the questions we hear most.` })] }), (0, y.jsx)(`div`, { className: `rt-faq-grid`, children: ql.map((e, t) => (0, y.jsxs)(`div`, { className: `rt-faq-item${s === t ? ` is-open` : ``}`, children: [(0, y.jsxs)(`button`, { type: `button`, id: `rt-faq-q-${t}`, "aria-expanded": s === t, "aria-controls": `rt-faq-a-${t}`, onClick: () => c(s === t ? null : t), className: `rt-faq-q`, children: [(0, y.jsx)(`span`, { children: e.q }), (0, y.jsx)(`span`, { className: `rt-faq-chev`, "aria-hidden": `true` })] }), s === t && (0, y.jsx)(`div`, { id: `rt-faq-a-${t}`, role: `region`, "aria-labelledby": `rt-faq-q-${t}`, className: `rt-faq-a`, children: e.a })] }, t)) })] })] }) } function Yl() { return window.matchMedia(`(prefers-color-scheme: dark)`).matches ? `dark` : `light` } function Xl() { let [e, t] = (0, _.useState)(() => { try { let e = localStorage.getItem(`theme`); if (e === `light` || e === `dark`) return e } catch { } return Yl() }); return (0, _.useEffect)(() => { document.documentElement.classList.toggle(`dark`, e === `dark`); try { localStorage.setItem(`theme`, e) } catch { } }, [e]), { theme: e, toggle: (0, _.useCallback)(() => { t(e => e === `dark` ? `light` : `dark`) }, []) } } var Zl = { home: `Home`, profile: `Profile`, preview: `Preview`, about: `About`, contact: `Contact` }, Ql = Object.keys(Zl); var RT_DENY = [`preview`]; function RTblockedNow() { try { if (window.RTAccess) return window.RTAccess.blockedTabs(); var c = window.RT_ACCESS_CONFIG; return c && Array.isArray(c.blockedTabs) ? c.blockedTabs.slice() : RT_DENY.slice() } catch (e) { return RT_DENY.slice() } } function RTblockedTab(e) { return RTblockedNow().indexOf(e) !== -1 } function RTfallbackTab() { try { return window.RTAccess && window.RTAccess.fallbackTab() || `home` } catch (e) { return `home` } } function RTnameBad(e) { try { return !!(window.RTAccess && window.RTAccess.implausibleName && window.RTAccess.implausibleName(e)) } catch (t) { return !1 } } function RTuseBlockedTabs() { let [e, t] = (0, _.useState)(RTblockedNow); return (0, _.useEffect)(() => { let n = () => { let r = RTblockedNow(); t(e => e.length === r.length && e.every((e, t) => e === r[t]) ? e : r) }, r = window.RTAccess && window.RTAccess.event || `resume-tailor:access-changed`; return document.addEventListener(r, n), n(), () => document.removeEventListener(r, n) }, []), e } function $l() { let [e, t] = (0, _.useState)(`home`), RTblocked = RTuseBlockedTabs(), RTtab = RTblocked.includes(e) ? RTfallbackTab() : e, { theme: n, toggle: r } = Xl(), i = (0, _.useCallback)(e => { e in Zl && !RTblockedTab(e) && t(e) }, [RTblocked]); (0, _.useEffect)(() => { RTtab !== e && t(RTtab) }, [RTtab, e]); return (0, y.jsxs)(`div`, { className: `flex flex-col h-screen overflow-hidden`, children: [(0, y.jsx)(`header`, { className: `shrink-0 border-b border-[var(--border)] bg-[var(--nav-bg)]`, children: (0, y.jsxs)(`nav`, { className: `flex items-center justify-between px-8 py-3`, children: [(0, y.jsx)(`div`, { className: `text-lg font-bold tracking-tight cursor-pointer text-[var(--text-h)]`, onClick: e => { t(`home`); try { window.RTLogoTap && window.RTLogoTap(e) } catch { } }, children: `Resume Tailor` }), (0, y.jsxs)(`div`, { className: `flex items-center gap-1`, children: [Ql.filter(e => !RTblocked.includes(e)).map(n => (0, y.jsx)(`button`, { onClick: () => t(n), className: `px-4 py-1.5 rounded-lg text-sm font-medium transition-colors cursor-pointer ${RTtab === n ? `text-white` : `text-[var(--text)] hover:bg-[var(--accent-bg)] hover:text-[var(--accent)]`}`, style: RTtab === n ? { backgroundImage: `var(--accent-gradient)` } : void 0, children: Zl[n] }, n)), (0, y.jsx)(`div`, { className: `w-px h-5 bg-[var(--border)] mx-2` }), (0, y.jsx)(`button`, { onClick: r, className: `p-2 rounded-lg text-[var(--text)] hover:bg-[var(--accent-bg)] hover:text-[var(--accent)] transition-colors cursor-pointer`, "aria-label": `Switch to ${n === `dark` ? `light` : `dark`} mode`, title: `Switch to ${n === `dark` ? `light` : `dark`} mode`, children: n === `dark` ? (0, y.jsxs)(`svg`, { width: `18`, height: `18`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: [(0, y.jsx)(`circle`, { cx: `12`, cy: `12`, r: `5` }), (0, y.jsx)(`line`, { x1: `12`, y1: `1`, x2: `12`, y2: `3` }), (0, y.jsx)(`line`, { x1: `12`, y1: `21`, x2: `12`, y2: `23` }), (0, y.jsx)(`line`, { x1: `4.22`, y1: `4.22`, x2: `5.64`, y2: `5.64` }), (0, y.jsx)(`line`, { x1: `18.36`, y1: `18.36`, x2: `19.78`, y2: `19.78` }), (0, y.jsx)(`line`, { x1: `1`, y1: `12`, x2: `3`, y2: `12` }), (0, y.jsx)(`line`, { x1: `21`, y1: `12`, x2: `23`, y2: `12` }), (0, y.jsx)(`line`, { x1: `4.22`, y1: `19.78`, x2: `5.64`, y2: `18.36` }), (0, y.jsx)(`line`, { x1: `18.36`, y1: `5.64`, x2: `19.78`, y2: `4.22` })] }) : (0, y.jsx)(`svg`, { width: `18`, height: `18`, viewBox: `0 0 24 24`, fill: `none`, stroke: `currentColor`, strokeWidth: `2`, strokeLinecap: `round`, strokeLinejoin: `round`, children: (0, y.jsx)(`path`, { d: `M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z` }) }) })] })] }) }), (0, y.jsxs)(`main`, { className: `flex-1 min-h-0 overflow-auto`, children: [RTtab === `home` && (0, y.jsx)(C, { onNavigate: i }), RTtab === `profile` && (0, y.jsx)(I, {}), RTtab === `preview` && (0, y.jsx)(Bl, {}), RTtab === `about` && (0, y.jsx)(Wl, {}), RTtab === `contact` && (0, y.jsx)(Jl, {})] }), (0, y.jsxs)(`footer`, { className: `shrink-0 border-t border-[var(--border)] bg-[var(--footer-bg)] px-8 py-3 flex items-center justify-between text-xs text-[var(--text)]`, children: [(0, y.jsxs)(`span`, { children: [`© `, new Date().getFullYear(), ` Resume Tailor`] }), (0, y.jsx)(`span`, { children: `Designed & Developed by @favhacker` })] })] }) } (0, g.createRoot)(document.getElementById(`root`)).render((0, y.jsx)(_.StrictMode, { children: (0, y.jsx)($l, {}) })); export { o as n, c as r, L as t };

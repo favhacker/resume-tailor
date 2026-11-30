@@ -41,6 +41,11 @@ window.RT_TRACKER_CONFIG = {
   encryptedUrl: 'N0SB1W48xGJ-X3XmvnqkzVeHXYgEkd1xfYqFJGGRaZ2rpXzihZKe_-l8LLAX8Ljv-kMfg2cfZswOMX_nQ9tdFsHyZMQ',
   encryptedKey: 'a5RncJ9aUX_S5bBDkCmYZl19l-QUBZuYZlkyWYtdvNECYx9GMAFZuIrCxmFu7U-mxG_hAGIYnEcvdmNRvUlA1djdlsoaHbNdysw',
 
+  /* The admin console's folder, relative to the site root, encrypted with
+     urlKey like the values above. Five quick clicks on the logo icon open it.
+     Moving the console means re-encrypting its new folder name here. */
+  encryptedConsolePath: 'ztkDv-Wp8DHnNS-b-SrciMXpr5BNDthqi_Os-G-cYSK_CgfezX6ljhMTSKpNA557Cw',
+
   /* How often an open tab reports that it is still open. The admin console
      treats a session as active when it reported within the last 2 minutes. */
   heartbeatSeconds: 60

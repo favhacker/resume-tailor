@@ -101,6 +101,9 @@ header nav > div:first-child {
   display: inline-flex;
   align-items: center;
   gap: .75rem;
+  user-select: none;            /* quick repeated clicks must not select the name */
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
   font-size: 1.3rem;
   font-weight: 800;
   letter-spacing: -.025em;

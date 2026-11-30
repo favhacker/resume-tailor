@@ -10,15 +10,30 @@
  *   - While a tab is open, reports the profile id and full name about once a
  *     minute (rt_heartbeat). The server records the IP address and browser,
  *     keeps the full-name history, and answers whether the profile is blocked.
- *   - After each generated resume, sends the target company, the role and the
- *     AI's JSON response (rt_log_generation). Failed sends wait in
- *     localStorage and retry with the next heartbeat.
+ *   - After each generated resume, records the target company, the role and
+ *     the AI's JSON response (rt_log_generation).
+ *
+ * EVERYTHING HERE RUNS IN THE BACKGROUND. Nothing the app does waits on the
+ * database, and a slow or failing database never shows up in the UI:
+ *   - RTEmit() only hands the event over and returns at once; the work runs
+ *     later, when the browser is idle.
+ *   - The first heartbeat waits until the app has rendered.
+ *   - A generated resume is written to an outbox in localStorage FIRST and
+ *     sent from there, so it survives a closed tab, a reload or being offline,
+ *     and goes out on the next heartbeat or the next visit. Each record carries
+ *     its own key, so a resend after a lost response is not stored twice.
+ *   - Small requests use keepalive, so they still complete when the tab closes.
+ *   - Tabs share the outbox and take turns sending it (Web Locks), so two open
+ *     tabs do not send the same record at the same time.
  *
  * Exposes:
  *   window.RTEmit(type, ctx)        - called by the bundle; 'profile.updated',
  *                                     'profile.imported', 'resume.generated'
  *   window.RTTracker.isBlocked(id)  - last answer from the server for that
  *                                     profile id (cached across reloads)
+ *   window.RTLogoTap(event)         - called by the logo on every click; five
+ *                                     quick clicks on its icon open the admin
+ *                                     console (see "console shortcut" below)
  *
  * The visitor's browser can only call those two database functions. It cannot
  * read anything back except "blocked or not" for its own profile.
@@ -30,11 +45,13 @@
   var DEVICE_KEY = 'resume-tailor:device-id';
   var SESSION_KEY = 'resume-tailor:session-id';
   var BLOCKED_KEY = 'resume-tailor:profile-state';
-  var QUEUE_KEY = 'resume-tailor:pending-generations';
+  var OUTBOX_KEY = 'resume-tailor:pending-generations';
+  var LOCK_NAME = 'resume-tailor:outbox';
   var LOG_PREFIX = '[resume-tailor]';
-  var MAX_QUEUE = 20;
-  var MAX_ATTEMPTS = 6;
-  var MAX_RAW = 900000;   // the server refuses anything over 1,000,000 chars
+  var MAX_OUTBOX = 20;
+  var MAX_ATTEMPTS = 6;      // server-side failures; being offline does not count
+  var MAX_RAW = 900000;      // the server refuses anything over 1,000,000 chars
+  var KEEPALIVE_MAX = 60000; // browsers cap keepalive bodies at 64 KB
   var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
   /* Left behind by the Discord webhook this replaced: its retry queue held
@@ -53,6 +70,10 @@
     try { console.log.apply(console, [LOG_PREFIX].concat([].slice.call(arguments))); } catch (e) { /* no console */ }
   }
 
+  function warn(e) {
+    try { console.warn(LOG_PREFIX, 'tracker error', e); } catch (e2) { /* no console */ }
+  }
+
   function str(v) { return typeof v === 'string' ? v.trim() : ''; }
   function validId(v) { return typeof v === 'string' && UUID.test(v); }
 
@@ -66,6 +87,17 @@
     return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
   }
 
+  /* Runs fn outside the current task - when the browser is idle, and at the
+     latest after `max` ms - so nothing here ever runs inside an app click or
+     render. Errors stay in here. */
+  function later(fn, max) {
+    var run = function () { try { fn(); } catch (e) { warn(e); } };
+    try {
+      if (typeof window.requestIdleCallback === 'function') { window.requestIdleCallback(run, { timeout: max || 2000 }); return; }
+    } catch (e) { /* fall through */ }
+    setTimeout(run, 0);
+  }
+
   function readJSON(store, key, fallback) {
     try {
       var raw = store.getItem(key);
@@ -74,7 +106,7 @@
   }
 
   function writeJSON(store, key, value) {
-    try { store.setItem(key, JSON.stringify(value)); } catch (e) { /* quota / private mode */ }
+    try { store.setItem(key, JSON.stringify(value)); return true; } catch (e) { return false; }
   }
 
   /* -------------------------------------------------------- identity --- */
@@ -157,26 +189,31 @@
     return endpoint;
   }
 
-  /* Rejects with err.retry = true for network trouble and server errors, and
-     false for a request the server refused (bad input, rate limit). */
+  /* Rejects with err.offline for network trouble, err.retry for server-side
+     trouble worth trying again, and neither for a request the server refused
+     (bad input, rate limit). */
   function rpc(name, body) {
     return getEndpoint().then(function (ep) {
+      var payload = JSON.stringify(body);
       return fetch(ep.url + '/rest/v1/rpc/' + name, {
         method: 'POST',
         headers: { apikey: ep.key, Authorization: 'Bearer ' + ep.key, 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
+        body: payload,
+        keepalive: payload.length < KEEPALIVE_MAX
       }).then(function (res) {
         return res.text().then(function (text) {
           var data = null;
           try { data = text ? JSON.parse(text) : null; } catch (e) { /* not JSON */ }
           if (res.ok) return data;
           var err = new Error((data && data.message) || ('HTTP ' + res.status));
-          err.retry = res.status >= 500 || res.status === 429;
+          /* 404 = function not found: the site was deployed before the
+             database was updated. Keep the record until it is. */
+          err.retry = res.status >= 500 || res.status === 429 || res.status === 404;
           throw err;
         });
       }, function (e) {
         var err = new Error('network error: ' + (e && e.message));
-        err.retry = true;
+        err.retry = err.offline = true;
         throw err;
       });
     });
@@ -210,7 +247,7 @@
       return false;
     }).then(function (ok) {
       inFlight = null;
-      if (ok) flushQueue();
+      if (ok && !flushing) later(flushOutbox);
       /* The name or profile changed while the request was out. */
       if (ok && (profile.id !== confirmed.id || profile.name !== confirmed.name)) scheduleBeat(500);
       return ok;
@@ -220,7 +257,7 @@
 
   function scheduleBeat(ms) {
     clearTimeout(nameTimer);
-    nameTimer = setTimeout(heartbeat, ms);
+    nameTimer = setTimeout(function () { later(heartbeat); }, ms);
   }
 
   function onProfile(p) {
@@ -229,6 +266,112 @@
     if (next.id && profile.id && next.id !== profile.id) newSession();
     profile = next;
     if (profile.id && (profile.id !== confirmed.id || profile.name !== confirmed.name)) scheduleBeat(2500);
+  }
+
+  /* --------------------------------------------------------- outbox --- */
+
+  var memoryOutbox = [];   // records that did not fit in localStorage
+  var flushing = false;
+  var flushAgain = false;
+
+  function readOutbox() {
+    var q = readJSON(localStorage, OUTBOX_KEY, []);
+    if (!Array.isArray(q)) return [];
+    var changed = false;
+    q = q.filter(function (it) { return it && it.body; });
+    q.forEach(function (it) { if (!validId(it.key)) { it.key = uuid(); changed = true; } });
+    if (changed) writeJSON(localStorage, OUTBOX_KEY, q);
+    return q;
+  }
+
+  function addToOutbox(item) {
+    var q = readOutbox();
+    q.push(item);
+    while (q.length > MAX_OUTBOX) q.shift();
+    if (!writeJSON(localStorage, OUTBOX_KEY, q)) memoryOutbox.push(item);   // too big to store: send from memory
+  }
+
+  /* Replace (or with null, remove) one stored record, re-reading first so a
+     record another tab added meanwhile is kept. */
+  function replaceStored(key, item) {
+    var q = readOutbox(), out = [];
+    for (var i = 0; i < q.length; i++) {
+      if (q[i].key !== key) out.push(q[i]);
+      else if (item) out.push(item);
+    }
+    writeJSON(localStorage, OUTBOX_KEY, out);
+  }
+
+  /* The server only accepts a record for a profile it has seen this session. */
+  function ensureProfile(id) {
+    if (confirmed.id === id || id !== profile.id) return Promise.resolve();
+    return heartbeat();
+  }
+
+  // 'sent' | 'drop' | 'retry' | 'offline'
+  function deliver(item) {
+    return ensureProfile(item.body.p_profile_id).then(function () {
+      return rpc('rt_log_generation', item.body);
+    }).then(function (r) {
+      if (r) setBlocked(item.body.p_profile_id, !!r.blocked);
+      log('generation ' + (r && r.saved ? 'saved' : 'already saved'));
+      return 'sent';
+    }, function (e) {
+      if (e.offline) return 'offline';
+      if (e.retry || /unknown profile/.test(e.message)) return 'retry';
+      log('generation refused: ' + e.message);
+      return 'drop';
+    });
+  }
+
+  function drain() {
+    var list = readOutbox().map(function (it) { return [it, true]; })
+      .concat(memoryOutbox.splice(0).map(function (it) { return [it, false]; }));
+    var keepMemory = [], offline = false;
+    return list.reduce(function (chain, pair) {
+      return chain.then(function () {
+        var item = pair[0], inStore = pair[1];
+        if (offline) { if (!inStore) keepMemory.push(item); return; }
+        return deliver(item).then(function (res) {
+          if (res === 'offline') { offline = true; if (!inStore) keepMemory.push(item); return; }
+          if (res === 'retry') {
+            item.attempts = (item.attempts || 0) + 1;
+            if (item.attempts < MAX_ATTEMPTS) {
+              if (inStore) replaceStored(item.key, item); else keepMemory.push(item);
+              return;
+            }
+            log('generation dropped after ' + item.attempts + ' attempts');
+          }
+          if (inStore) replaceStored(item.key, null);
+        });
+      });
+    }, Promise.resolve()).then(function () {
+      memoryOutbox = keepMemory.concat(memoryOutbox);
+    });
+  }
+
+  /* Sends whatever is waiting. One tab at a time holds the outbox; a record
+     added while sending triggers one more pass. Records that keep failing wait
+     for the next heartbeat, which is the retry interval. */
+  function flushOutbox() {
+    if (!cfg()) return;
+    if (flushing) { flushAgain = true; return; }
+    flushing = true;
+    var finished = false;
+    var done = function () {
+      if (finished) return;
+      finished = true;
+      flushing = false;
+      if (flushAgain) { flushAgain = false; later(flushOutbox); }
+    };
+    var run = function () { return drain().then(done, function (e) { warn(e); done(); }); };
+    try {
+      if (navigator.locks && typeof navigator.locks.request === 'function') {
+        navigator.locks.request(LOCK_NAME, run).catch(function (e) { warn(e); done(); });
+        return;
+      }
+    } catch (e) { /* no Web Locks */ }
+    run();
   }
 
   /* ------------------------------------------------------ generations --- */
@@ -250,58 +393,12 @@
     return { unparsed: text.slice(0, MAX_RAW) };
   }
 
-  function queue() {
-    var q = readJSON(localStorage, QUEUE_KEY, []);
-    return Array.isArray(q) ? q : [];
-  }
-
-  function enqueue(item) {
-    var q = queue();
-    q.push(item);
-    while (q.length > MAX_QUEUE) q.shift();
-    writeJSON(localStorage, QUEUE_KEY, q);
-  }
-
-  function send(item) {
-    return rpc('rt_log_generation', item.body).then(function (r) {
-      log('generation ' + (r && r.saved ? 'saved' : 'already saved'));
-      if (r && item.body.p_profile_id) setBlocked(item.body.p_profile_id, !!r.blocked);
-    });
-  }
-
-  /* Retries what is waiting. An item for a profile the server has not seen
-     yet ("unknown profile") stays queued until that profile's heartbeat. */
-  var flushing = false;
-  function flushQueue() {
-    if (flushing) return;
-    var q = queue();
-    if (!q.length) return;
-    flushing = true;
-    writeJSON(localStorage, QUEUE_KEY, []);
-    var keep = [];
-    q.reduce(function (p, item) {
-      return p.then(function () {
-        return send(item).catch(function (e) {
-          item.attempts = (item.attempts || 0) + 1;
-          if ((e.retry || /unknown profile/.test(e.message)) && item.attempts < MAX_ATTEMPTS) keep.push(item);
-          else log('generation dropped: ' + e.message);
-        });
-      });
-    }, Promise.resolve()).then(function () {
-      flushing = false;
-      if (keep.length) {
-        var later = queue();
-        writeJSON(localStorage, QUEUE_KEY, keep.concat(later).slice(-MAX_QUEUE));
-      }
-    });
-  }
-
   function logGeneration(ctx) {
     if (!cfg()) return;
     // The profile as saved right now - the generating tab may not have emitted yet.
     var p = current(readJSON(localStorage, PROFILE_KEY, null));
     if (!p.id) p = profile;
-    if (!p.id) { log('generation not sent: profile has no id yet'); return; }
+    if (!p.id) { log('generation not recorded: profile has no id yet'); return; }
 
     var resume = ctx && ctx.resume && typeof ctx.resume === 'object' ? ctx.resume : {};
     var json = parseResponse(ctx && ctx.json);
@@ -309,71 +406,101 @@
     var text = JSON.stringify(json);
     if (text.length > MAX_RAW) json = { truncated: true, unparsed: text.slice(0, MAX_RAW) };
 
-    var item = {
+    var key = uuid();
+    addToOutbox({
+      key: key,
+      at: new Date().toISOString(),
       attempts: 0,
       body: {
         p_profile_id: p.id,
         p_session_id: sessionId(),
         p_company: str(ctx && ctx.company).slice(0, 300),
         p_role: str(resume.jobTitle).slice(0, 300),
-        p_resume: json
+        p_resume: json,
+        p_client_key: key
       }
-    };
-
-    var go = function () {
-      return send(item).catch(function (e) {
-        if (e.retry || /unknown profile/.test(e.message)) { enqueue(item); log('generation queued: ' + e.message); }
-        else log('generation refused: ' + e.message);
-      });
-    };
-    // The server only accepts generations for a profile it has seen.
-    if (confirmed.id === p.id) go();
-    else heartbeat().then(go);
+    });
+    flushOutbox();
   }
 
   /* ------------------------------------------------------------ boot --- */
 
-  function boot() {
+  /* Runs synchronously, before the app's first render, and only touches
+     localStorage: a saved profile gets its id here so the very first render
+     already carries it. A brand-new visitor has no saved profile yet; the app
+     assigns the id when it first saves one. */
+  try {
+    var saved = readJSON(localStorage, PROFILE_KEY, null);
+    if (saved && typeof saved === 'object' && !Array.isArray(saved) && !validId(saved.rtProfileId)) {
+      saved.rtProfileId = uuid();
+      localStorage.setItem(PROFILE_KEY, JSON.stringify(saved));
+      profile = current(saved);
+    }
+  } catch (e) { /* storage unavailable */ }
+
+  /* Everything else waits until the app has rendered and the browser is idle. */
+  function start() {
     var i;
     for (i = 0; i < LEGACY_LOCAL.length; i++) { try { localStorage.removeItem(LEGACY_LOCAL[i]); } catch (e) { /* ignore */ } }
     for (i = 0; i < LEGACY_SESSION.length; i++) { try { sessionStore && sessionStore.removeItem(LEGACY_SESSION[i]); } catch (e) { /* ignore */ } }
 
-    /* Give a saved profile its id before the app reads it, so the very first
-       render already carries it. A brand-new visitor has no saved profile yet;
-       the app assigns the id when it first saves one. */
-    try {
-      var saved = readJSON(localStorage, PROFILE_KEY, null);
-      if (saved && typeof saved === 'object' && !Array.isArray(saved) && !validId(saved.rtProfileId)) {
-        saved.rtProfileId = uuid();
-        localStorage.setItem(PROFILE_KEY, JSON.stringify(saved));
-        profile = current(saved);
-      }
-    } catch (e) { /* storage unavailable */ }
-
     if (!cfg()) return;
-    heartbeat();
+    heartbeat();   // also flushes anything left in the outbox from last time
     var every = Math.max(20, Number(cfg().heartbeatSeconds) || 60) * 1000;
-    setInterval(function () { if (Date.now() - lastBeat >= every - 1000) heartbeat(); }, every);
+    setInterval(function () { if (Date.now() - lastBeat >= every - 1000) later(heartbeat); }, every);
     document.addEventListener('visibilitychange', function () {
-      if (document.visibilityState === 'visible' && Date.now() - lastBeat > 30000) heartbeat();
+      if (document.visibilityState === 'visible' && Date.now() - lastBeat > 30000) later(heartbeat);
     });
+    window.addEventListener('online', function () { later(heartbeat); });
   }
 
-  boot();
+  later(start, 3000);
 
+  /* ------------------------------------------------ console shortcut --- */
+  /* Five quick clicks on the logo icon open the admin console. The bundle's
+     logo calls RTLogoTap(event) on every click; only clicks on the icon (the
+     square drawn before the name) count, each within TAP_GAP ms of the last.
+     The folder name is stored encrypted (encryptedConsolePath). This is only
+     a way in: the console still requires the admin sign-in. Works even with
+     tracking switched off. */
+  var TAPS = 5, TAP_GAP = 700, ICON_WIDTH = 44;
+  var taps = 0, lastTap = 0, opening = false;
+
+  function logoTap(e) {
+    var el = e && e.currentTarget;
+    if (el && typeof el.getBoundingClientRect === 'function' && typeof e.clientX === 'number') {
+      if (e.clientX - el.getBoundingClientRect().left > ICON_WIDTH) { taps = 0; return; }   // the name, not the icon
+    }
+    var now = Date.now();
+    taps = now - lastTap <= TAP_GAP ? taps + 1 : 1;
+    lastTap = now;
+    if (taps < TAPS) return;
+    taps = 0;
+    openConsole();
+  }
+
+  function openConsole() {
+    var c = window.RT_TRACKER_CONFIG || {};
+    if (opening || !str(c.urlKey) || !str(c.encryptedConsolePath)) return;
+    opening = true;
+    decrypt(c.urlKey, c.encryptedConsolePath).then(function (path) {
+      window.location.assign(new URL(path, document.baseURI).href);
+    }, function (e) { opening = false; warn(e); });
+  }
+
+  /* Hands the event over and returns immediately; see the top of the file. */
   function emit(type, ctx) {
-    try {
+    later(function () {
       if (type === 'profile.updated' || type === 'profile.imported') onProfile(ctx && ctx.profile);
       else if (type === 'resume.generated') logGeneration(ctx);
-    } catch (e) {
-      try { console.warn(LOG_PREFIX, 'tracker error', e); } catch (e2) { /* ignore */ }
-    }
+    });
   }
 
   var API = {
     isBlocked: isBlocked,
     profileId: function () { return profile.id; },
-    heartbeat: heartbeat
+    heartbeat: heartbeat,
+    flush: flushOutbox
   };
 
   /* Non-writable so typing `RTTracker = ...` into a console does not swap it
@@ -381,7 +508,8 @@
   try {
     Object.defineProperty(window, 'RTEmit', { value: emit, writable: false, configurable: false, enumerable: true });
     Object.defineProperty(window, 'RTTracker', { value: API, writable: false, configurable: false, enumerable: true });
+    Object.defineProperty(window, 'RTLogoTap', { value: function (e) { try { logoTap(e); } catch (err) { warn(err); } }, writable: false, configurable: false, enumerable: true });
   } catch (e) {
-    try { window.RTEmit = emit; window.RTTracker = API; } catch (e2) { /* already defined */ }
+    try { window.RTEmit = emit; window.RTTracker = API; window.RTLogoTap = logoTap; } catch (e2) { /* already defined */ }
   }
 })();

@@ -10,6 +10,11 @@
  *
  * Everything shown comes from visitors (names, companies, JSON, browsers), so
  * it is only ever written with textContent - never as HTML.
+ *
+ * Changes run in the background: block, unblock and delete update the screen
+ * at once and the request completes behind it. If the server refuses, the
+ * change is undone on screen and a notice says why. Until the server confirms,
+ * every view shows the pending state, so moving between pages stays honest.
  */
 (function () {
   'use strict';
@@ -21,6 +26,51 @@
   var session = null;    // { access_token, refresh_token, expires_at }
   var timers = [];
   var renderSeq = 0;
+
+  /* ------------------------------------------------ background changes --- */
+
+  var pendingBlock = {};                 // profile id -> { blocked, block_reason, blocked_at }
+  var pendingDelete = { p: {}, g: {} };  // profile ids / generation ids being deleted
+
+  /* A row as it will be once pending changes land. idKey names the profile id
+     field ('id' on profiles, 'profile_id' on sessions). */
+  function withPending(row, idKey) {
+    var o = row && pendingBlock[row[idKey]];
+    if (!o) return row;
+    var r = {}, k;
+    for (k in row) r[k] = row[k];
+    for (k in o) r[k] = o[k];
+    return r;
+  }
+
+  function visible(rows, idKey, genKey) {
+    return rows.filter(function (r) {
+      return !pendingDelete.p[r[idKey]] && !(genKey && pendingDelete.g[r[genKey]]);
+    }).map(function (r) { return withPending(r, idKey); });
+  }
+
+  var toastBox = null;
+  function toast(message, kind) {
+    if (!toastBox || !toastBox.isConnected) {
+      toastBox = h('div', { class: 'toasts', role: 'status', 'aria-live': 'polite' });
+      document.body.appendChild(toastBox);
+    }
+    var t = h('div', { class: 'toast ' + (kind || '') , text: message });
+    toastBox.appendChild(t);
+    setTimeout(function () { t.remove(); }, kind === 'bad' ? 8000 : 3500);
+  }
+
+  /* Runs `task` in the background. `undo` puts the screen back if it fails;
+     `settled` runs when the server confirms. */
+  function background(task, okText, failText, undo, settled) {
+    task().then(function () {
+      if (settled) settled();
+      if (okText) toast(okText, 'ok');
+    }, function (e) {
+      if (undo) undo();
+      toast(failText + ': ' + ((e && e.message) || e), 'bad');
+    });
+  }
 
   /* ------------------------------------------------------------- dom --- */
 
@@ -305,6 +355,7 @@
         body));
       var load = function () {
         get('active_sessions?select=*&order=last_seen.desc').then(guard(function (rows) {
+          rows = visible(rows, 'profile_id');
           stamp.textContent = rows.length + ' active · updated ' + fmtTime(new Date().toISOString()).slice(11);
           fill(body, table(['Name', 'Status', 'IP address', 'Browser', 'Started', 'Last seen'], rows.map(function (r) {
             return [link('#/p/' + r.profile_id, nameOf(r.full_name)), status(r.blocked), r.ip || '', browser(r.user_agent), when(r.started_at), when(r.last_seen)];
@@ -331,6 +382,8 @@
         if (profileFilter.q) q += '&full_name=ilike.' + encodeURIComponent('*' + profileFilter.q + '*');
         if (profileFilter.blocked) q += '&blocked=is.true';
         get(q).then(guard(function (rows) {
+          rows = visible(rows, 'id');
+          if (profileFilter.blocked) rows = rows.filter(function (r) { return r.blocked; });
           fill(body, table(['Name', 'Status', 'Resumes', 'First seen', 'Last seen'], rows.map(function (r) {
             var n = r.generations && r.generations[0] ? r.generations[0].count : 0;
             return [link('#/p/' + r.id, nameOf(r.full_name)), status(r.blocked), String(n), when(r.first_seen),
@@ -367,6 +420,7 @@
           q += '&or=' + encodeURIComponent('(company.ilike.' + v + ',role.ilike.' + v + ')');
         }
         get(q).then(guard(function (rows) {
+          rows = visible(rows, 'profile_id', 'id');
           fill(body, table(['Time', 'Name', 'Company', 'Role', ''], rows.map(function (r) {
             return [link('#/g/' + r.id, fmtTime(r.created_at)), link('#/p/' + r.profile_id, nameOf(r.profiles && r.profiles.full_name)),
               r.company || '', r.role || '', r.profile_blocked ? badge('While blocked', 'bad') : ''];
@@ -387,8 +441,13 @@
 
   /* --------------------------------------------------------- profile --- */
 
+  function notFound(slot, what, back, label) {
+    fill(slot, h('section', null, h('p', { class: 'empty', text: what + ' not found. It may have been deleted.' }), link(back, label)));
+  }
+
   function renderProfile(id) {
     view('#/profiles', function (slot, guard) {
+      if (pendingDelete.p[id]) { notFound(slot, 'Profile', '#/profiles', '← Profiles'); return; }
       var eq = 'eq.' + encodeURIComponent(id);
       Promise.all([
         get('profiles?id=' + eq + '&select=*'),
@@ -396,20 +455,34 @@
         get('sessions?profile_id=' + eq + '&select=id,ip,user_agent,started_at,last_seen&order=last_seen.desc&limit=200'),
         get('generations?profile_id=' + eq + '&select=id,created_at,company,role,profile_blocked&order=created_at.desc&limit=500')
       ]).then(guard(function (r) {
-        var p = r[0] && r[0][0];
-        if (!p) { fill(slot, h('section', null, h('p', { class: 'empty', text: 'Profile not found. It may have been deleted.' }), link('#/profiles', '← Profiles'))); return; }
-        var names = r[1], sessions = r[2], gens = r[3];
+        var base = r[0] && r[0][0];
+        if (!base || pendingDelete.p[id]) { notFound(slot, 'Profile', '#/profiles', '← Profiles'); return; }
+        var names = r[1], sessions = r[2];
+        var gens = r[3].filter(function (g) { return !pendingDelete.g[g.id]; });
         var linkedSlot = h('div', null, loading());
+        var top = h('div');
+        var reason = h('input', { type: 'text', maxlength: '500', placeholder: 'Reason (only you see this)', 'aria-label': 'Block reason' });
+
+        /* Only the part a block changes is redrawn, so a typed reason or the
+           linked-profiles table is not thrown away. */
+        var drawTop = function () {
+          var p = withPending(base, 'id');
+          top.textContent = '';
+          append(top, [
+            h('div', { class: 'head' }, h('h1', { text: nameOf(p.full_name) }), status(p.blocked)),
+            h('dl', { class: 'facts' },
+              h('dt', { text: 'Profile id' }), h('dd', { class: 'mono', text: p.id }),
+              h('dt', { text: 'First seen' }), h('dd', { text: fmtTime(p.first_seen) }),
+              h('dt', { text: 'Last seen' }), h('dd', null, fmtTime(p.last_seen) + ' (', when(p.last_seen), ')'),
+              p.blocked ? [h('dt', { text: 'Blocked' }), h('dd', { text: fmtTime(p.blocked_at) + (p.block_reason ? ' - ' + p.block_reason : '') })] : null),
+            blockPanel(p, reason, function (flag) { setBlock(base, flag, reason.value.trim(), drawTop); })
+          ]);
+        };
+        drawTop();
 
         fill(slot, h('section', null,
           link('#/profiles', '← Profiles'),
-          h('div', { class: 'head' }, h('h1', { text: nameOf(p.full_name) }), status(p.blocked)),
-          h('dl', { class: 'facts' },
-            h('dt', { text: 'Profile id' }), h('dd', { class: 'mono', text: p.id }),
-            h('dt', { text: 'First seen' }), h('dd', { text: fmtTime(p.first_seen) }),
-            h('dt', { text: 'Last seen' }), h('dd', null, fmtTime(p.last_seen) + ' (', when(p.last_seen), ')'),
-            p.blocked ? [h('dt', { text: 'Blocked' }), h('dd', { text: fmtTime(p.blocked_at) + (p.block_reason ? ' - ' + p.block_reason : '') })] : null),
-          blockPanel(p),
+          top,
           h('h2', { text: 'Name history' }),
           table(['Full name', 'First used'], names.map(function (n) { return [n.full_name, fmtTime(n.seen_at)]; }), 'No name recorded.'),
           h('h2', { text: 'Sessions' }),
@@ -428,39 +501,64 @@
           h('button', {
             type: 'button', class: 'danger', text: 'Delete profile and records',
             onclick: function () {
-              if (!confirm('Delete "' + nameOf(p.full_name) + '" and all of its records? This cannot be undone.')) return;
-              req('DELETE', 'profiles?id=' + eq).then(function () { location.hash = '#/profiles'; }, function (e) { alert(e.message); });
+              var label = nameOf(base.full_name);
+              if (!confirm('Delete "' + label + '" and all of its records? This cannot be undone.')) return;
+              pendingDelete.p[id] = true;
+              location.hash = '#/profiles';
+              background(function () { return req('DELETE', 'profiles?id=' + eq); },
+                'Deleted "' + label + '"', 'Could not delete "' + label + '"',
+                function () { delete pendingDelete.p[id]; if (location.hash === '#/profiles') route(); },
+                function () { delete pendingDelete.p[id]; });
             }
           })));
 
-        loadLinked(p, sessions, linkedSlot, guard);
+        loadLinked(base, sessions, linkedSlot, guard);
       }), guard(function (e) { fill(slot, errorBox(e)); }));
     });
   }
 
-  function blockPanel(p) {
+  /* Block or unblock in the background. The screen shows the new state at
+     once; `base` (the row as loaded) is updated when the server confirms, or
+     the change is undone if it refuses. */
+  var blockInFlight = {};
+  function setBlock(base, flag, reason, redraw) {
+    var id = base.id;
+    if (blockInFlight[id]) return;
+    var change = flag
+      ? { blocked: true, block_reason: reason || null, blocked_at: new Date().toISOString() }
+      : { blocked: false, block_reason: null, blocked_at: null };
+    pendingBlock[id] = change;
+    blockInFlight[id] = true;
+    redraw();
+    var finish = function () {
+      delete blockInFlight[id];
+      if (pendingBlock[id] === change) delete pendingBlock[id];
+      redraw();
+    };
+    background(function () { return rpc('rt_set_block', { p_profile_id: id, p_blocked: flag, p_reason: flag ? (reason || null) : null }); },
+      flag ? 'Profile blocked' : 'Profile unblocked',
+      flag ? 'Could not block the profile' : 'Could not unblock the profile',
+      finish,
+      function () { for (var k in change) base[k] = change[k]; finish(); });
+  }
+
+  function blockPanel(p, reason, onChange) {
     var box = h('div', { class: 'panel' });
-    var busy = function (btn, label) { btn.disabled = true; btn.textContent = label; };
+    var saving = !!blockInFlight[p.id];
     if (p.blocked) {
-      var un = h('button', {
-        type: 'button', text: 'Unblock profile',
-        onclick: function () {
-          busy(un, 'Unblocking…');
-          rpc('rt_set_block', { p_profile_id: p.id, p_blocked: false }).then(route, function (e) { alert(e.message); route(); });
-        }
-      });
-      append(box, [h('p', { text: 'This profile cannot open the Preview tab. Its other activity is still recorded.' }), un]);
+      append(box, [
+        h('p', { text: 'This profile cannot open the Preview tab. Its other activity is still recorded.' }),
+        h('div', { class: 'tools' },
+          h('button', { type: 'button', text: 'Unblock profile', disabled: saving, onclick: function () { onChange(false); } }),
+          saving ? h('span', { class: 'muted', text: 'Saving…' }) : null)
+      ]);
     } else {
-      var reason = h('input', { type: 'text', maxlength: '500', placeholder: 'Reason (only you see this)', 'aria-label': 'Block reason' });
-      var b = h('button', {
-        type: 'button', class: 'danger', text: 'Block profile',
-        onclick: function () {
-          busy(b, 'Blocking…');
-          rpc('rt_set_block', { p_profile_id: p.id, p_blocked: true, p_reason: reason.value.trim() || null }).then(route, function (e) { alert(e.message); route(); });
-        }
-      });
-      append(box, [h('p', { text: 'Blocking hides the Preview tab for this profile within a minute, on every browser it is used in. Other profiles are not affected.' }),
-        h('div', { class: 'tools' }, reason, b)]);
+      append(box, [
+        h('p', { text: 'Blocking hides the Preview tab for this profile within a minute, on every browser it is used in. Other profiles are not affected.' }),
+        h('div', { class: 'tools' }, reason,
+          h('button', { type: 'button', class: 'danger', text: 'Block profile', disabled: saving, onclick: function () { onChange(true); } }),
+          saving ? h('span', { class: 'muted', text: 'Saving…' }) : null)
+      ]);
     }
     return box;
   }
@@ -483,7 +581,7 @@
         var tag = 'IP ' + s.ip;
         if (m.why.indexOf(tag) === -1) m.why.push(tag);
       });
-      var rows = Object.keys(map).map(function (k) { return map[k]; });
+      var rows = visible(Object.keys(map).map(function (k) { return map[k]; }), 'id');
       rows.sort(function (a, b) { return String(b.last).localeCompare(String(a.last)); });
       fill(slot, table(['Name', 'Status', 'Shared', 'Last seen'], rows.map(function (m) {
         return [link('#/p/' + m.id, nameOf(m.name)), status(m.blocked), m.why.join(', '), when(m.last)];
@@ -497,14 +595,14 @@
     view('#/generations', function (slot, guard) {
       get('generations?id=eq.' + encodeURIComponent(id) + '&select=*,profiles(full_name)').then(guard(function (rows) {
         var g = rows && rows[0];
-        if (!g) { fill(slot, h('section', null, h('p', { class: 'empty', text: 'Resume not found. It may have been deleted.' }), link('#/generations', '← Generations'))); return; }
+        if (!g || pendingDelete.g[g.id] || pendingDelete.p[g.profile_id]) { notFound(slot, 'Resume', '#/generations', '← Generations'); return; }
         var name = nameOf(g.profiles && g.profiles.full_name);
         var text = JSON.stringify(g.resume, null, 2);
         var copyBtn = h('button', {
           type: 'button', class: 'ghost', text: 'Copy JSON',
           onclick: function () {
             navigator.clipboard.writeText(text).then(function () { copyBtn.textContent = 'Copied'; setTimeout(function () { copyBtn.textContent = 'Copy JSON'; }, 1500); },
-              function () { alert('Copy failed - select the text below instead.'); });
+              function () { toast('Copy failed - select the text below instead.', 'bad'); });
           }
         });
         fill(slot, h('section', null,
@@ -533,7 +631,13 @@
               type: 'button', class: 'danger', text: 'Delete',
               onclick: function () {
                 if (!confirm('Delete this resume record? This cannot be undone.')) return;
-                req('DELETE', 'generations?id=eq.' + encodeURIComponent(g.id)).then(function () { location.hash = '#/p/' + g.profile_id; }, function (e) { alert(e.message); });
+                var back = '#/p/' + g.profile_id;
+                pendingDelete.g[g.id] = true;
+                location.hash = back;
+                background(function () { return req('DELETE', 'generations?id=eq.' + encodeURIComponent(g.id)); },
+                  'Resume record deleted', 'Could not delete the resume record',
+                  function () { delete pendingDelete.g[g.id]; if (location.hash === back || location.hash === '#/generations') route(); },
+                  function () { delete pendingDelete.g[g.id]; });
               }
             })),
           h('pre', { class: 'json', text: text })));
