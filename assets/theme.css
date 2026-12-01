@@ -1053,3 +1053,60 @@ main :is(input, select, textarea):focus {
     transform: none;
   }
 }
+
+/* ---- Offline screen (assets/offline-screen.js) ----------------------------
+   Covers the app with the splash image, blurred, and a spinner while the app
+   cannot be used offline. The image is the boot screen's, so it is already
+   cached by the time the connection drops. */
+.rt-offline {
+  position: fixed;
+  inset: 0;
+  z-index: 2147482000;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background: linear-gradient(160deg, #0a5ee0, #0646c4);
+  opacity: 0;
+  transition: opacity .35s ease;
+}
+.rt-offline.rt-offline-on { opacity: 1; }
+.rt-offline-bg {
+  position: absolute;
+  inset: -48px;
+  width: calc(100% + 96px);
+  height: calc(100% + 96px);
+  object-fit: cover;
+  filter: blur(18px) saturate(1.15);
+}
+.rt-offline::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: rgba(3, 24, 80, .38);
+}
+.rt-offline-card {
+  position: relative;
+  z-index: 1;
+  max-width: 26rem;
+  padding: 1.5rem;
+  text-align: center;
+  color: #fff;
+  text-shadow: 0 1px 12px rgba(0, 0, 0, .25);
+}
+.rt-offline-spin {
+  width: 56px;
+  height: 56px;
+  margin: 0 auto 1.25rem;
+  border-radius: 50%;
+  border: 4px solid rgba(255, 255, 255, .3);
+  border-top-color: #fff;
+  animation: rt-offline-spin .9s linear infinite;
+}
+.rt-offline-title { margin: 0 0 .4rem; font-size: 1.4rem; font-weight: 700; letter-spacing: -.01em; }
+.rt-offline-text { margin: 0; font-size: .95rem; line-height: 1.55; opacity: .92; }
+@keyframes rt-offline-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .rt-offline-spin { animation-duration: 2.4s; }
+  .rt-offline { transition: none; }
+}
+

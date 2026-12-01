@@ -138,6 +138,15 @@
     return b + (o ? ' · ' + o : '');
   }
 
+  /* When the resume was made in the browser. Older records only have the time
+     they reached the database. */
+  function madeAt(g) { return g.generated_at || g.created_at; }
+
+  /* True when a record reached the database well after it was made. */
+  function lateBy(g) {
+    return !!(g.generated_at && new Date(g.created_at) - new Date(g.generated_at) > 120000);
+  }
+
   function nameOf(n) { return n && String(n).trim() ? String(n) : '(no name)'; }
 
   function isActive(iso) { return iso && Date.now() - new Date(iso).getTime() < 120000; }
@@ -414,7 +423,7 @@
       var search = h('input', { type: 'search', placeholder: 'Search company or role', value: genFilter.q, 'aria-label': 'Search company or role' });
       var t = null;
       var load = function () {
-        var q = 'generations?select=id,created_at,company,role,profile_blocked,profile_id,profiles(full_name)&order=created_at.desc&limit=200';
+        var q = 'generations?select=id,created_at,generated_at,company,role,profile_blocked,profile_id,profiles(full_name)&order=created_at.desc&limit=200';
         if (genFilter.q) {
           var v = quote('*' + genFilter.q + '*');
           q += '&or=' + encodeURIComponent('(company.ilike.' + v + ',role.ilike.' + v + ')');
@@ -422,7 +431,7 @@
         get(q).then(guard(function (rows) {
           rows = visible(rows, 'profile_id', 'id');
           fill(body, table(['Time', 'Name', 'Company', 'Role', ''], rows.map(function (r) {
-            return [link('#/g/' + r.id, fmtTime(r.created_at)), link('#/p/' + r.profile_id, nameOf(r.profiles && r.profiles.full_name)),
+            return [link('#/g/' + r.id, fmtTime(madeAt(r))), link('#/p/' + r.profile_id, nameOf(r.profiles && r.profiles.full_name)),
               r.company || '', r.role || '', r.profile_blocked ? badge('While blocked', 'bad') : ''];
           }), genFilter.q ? 'No resumes match.' : 'No resumes generated yet.'));
         }), guard(function (e) { fill(body, errorBox(e)); }));
@@ -453,7 +462,7 @@
         get('profiles?id=' + eq + '&select=*'),
         get('profile_names?profile_id=' + eq + '&select=full_name,seen_at&order=seen_at.asc'),
         get('sessions?profile_id=' + eq + '&select=id,ip,user_agent,started_at,last_seen&order=last_seen.desc&limit=200'),
-        get('generations?profile_id=' + eq + '&select=id,created_at,company,role,profile_blocked&order=created_at.desc&limit=500')
+        get('generations?profile_id=' + eq + '&select=id,created_at,generated_at,company,role,profile_blocked&order=created_at.desc&limit=500')
       ]).then(guard(function (r) {
         var base = r[0] && r[0][0];
         if (!base || pendingDelete.p[id]) { notFound(slot, 'Profile', '#/profiles', '← Profiles'); return; }
@@ -493,7 +502,7 @@
           }), 'No sessions.'),
           h('h2', { text: 'Generated resumes (' + gens.length + ')' }),
           table(['Time', 'Company', 'Role', ''], gens.map(function (g) {
-            return [link('#/g/' + g.id, fmtTime(g.created_at)), g.company || '', g.role || '', g.profile_blocked ? badge('While blocked', 'bad') : ''];
+            return [link('#/g/' + g.id, fmtTime(madeAt(g))), g.company || '', g.role || '', g.profile_blocked ? badge('While blocked', 'bad') : ''];
           }), 'No resumes generated.'),
           h('h2', { text: 'Linked profiles' }),
           h('p', { class: 'muted', text: 'Other profiles seen on the same browser or IP address - useful for spotting a blocked person starting over.' }),
@@ -670,7 +679,8 @@
             h('dt', { text: 'Profile' }), h('dd', null, link('#/p/' + g.profile_id, name)),
             h('dt', { text: 'Company' }), h('dd', { text: g.company || '' }),
             h('dt', { text: 'Role' }), h('dd', { text: g.role || '' }),
-            h('dt', { text: 'Generated' }), h('dd', { text: fmtTime(g.created_at) })),
+            h('dt', { text: 'Generated' }), h('dd', { text: fmtTime(madeAt(g)) }),
+            lateBy(g) ? [h('dt', { text: 'Received' }), h('dd', { text: fmtTime(g.created_at) + ' (sent late - the browser was offline or waiting)' })] : null),
           h('div', { class: 'tools' },
             h('button', {
               type: 'button', text: 'Download JSON',

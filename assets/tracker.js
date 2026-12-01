@@ -15,6 +15,9 @@
  *     localStorage, until the server has it - so it survives a closed tab too.
  *   - After each generated resume, records the target company, the role and
  *     the AI's JSON response (rt_log_generation).
+ *   - Keeps an "online lease": Preview is only open while the server has
+ *     answered for the profile recently, so a browser kept offline cannot go
+ *     on using it after being blocked (requireOnline in tracker.config.js).
  *
  * EVERYTHING HERE RUNS IN THE BACKGROUND. Nothing the app does waits on the
  * database, and a slow or failing database never shows up in the UI:
@@ -48,6 +51,7 @@
   var DEVICE_KEY = 'resume-tailor:device-id';
   var SESSION_KEY = 'resume-tailor:session-id';
   var BLOCKED_KEY = 'resume-tailor:profile-state';
+  var VERIFIED_KEY = 'resume-tailor:profile-verified';   // profile id -> when the server last answered for it
   var OUTBOX_KEY = 'resume-tailor:pending-generations';
   var PENDING_PROFILE_KEY = 'resume-tailor:pending-profile';   // latest copy waiting to be stored
   var SYNCED_KEY = 'resume-tailor:profile-synced';             // { id, hash } of the copy last stored
@@ -59,6 +63,7 @@
   var MAX_ATTEMPTS = 6;      // server-side failures; being offline does not count
   var MAX_RAW = 900000;      // the server refuses anything over 1,000,000 chars
   var KEEPALIVE_MAX = 60000; // browsers cap keepalive bodies at 64 KB
+  var RPC_TIMEOUT = 30000;   // a request still unanswered after this is treated as offline
   var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
   /* Left behind by the Discord webhook this replaced: its retry queue held
@@ -157,6 +162,113 @@
 
   function isBlocked(id) { return !!(id && blocked[id] === true); }
 
+  /* ---------------------------------------------------- online lease --- */
+  /* A browser that cannot reach the server cannot hear that its profile has
+     been blocked - a single-page app keeps working offline. So with
+     requireOnline on, Preview is only available while the server has answered
+     for this profile within the last offlineGraceMinutes; after that it locks
+     (reason 'offline') until the browser reaches the server again. Any server
+     reply counts: heartbeat, profile save, resume record. */
+
+  var verified = readJSON(localStorage, VERIFIED_KEY, {});
+  if (!verified || typeof verified !== 'object') verified = {};
+
+  function requireOnline() {
+    var c = cfg();
+    return !!(c && c.requireOnline !== false && str(c.encryptedUrl));
+  }
+
+  function graceMs() {
+    var m = Number((cfg() || {}).offlineGraceMinutes);
+    return (isFinite(m) && m >= 0 ? m : 3) * 60000;
+  }
+
+  /* True when this profile may not use Preview until the server answers.
+     A clock set back (a time in the future) does not count as fresh. */
+  function leaseExpired(id) {
+    if (!requireOnline()) return false;
+    if (!id) return true;
+    var at = Number(verified[id]) || 0, age = Date.now() - at;
+    return !(at && age >= -60000 && age <= graceMs());
+  }
+
+  /* ---------------------------------------------------- offline screen --- */
+  /* RTTracker.offline() decides when offline-screen.js covers the WHOLE app
+     (every tab, keyboard included), not just Preview. It is offline when:
+       - the browser says it is offline, or
+       - the last request to the server got no answer at all, or
+       - no answer has arrived for offlineGraceMinutes (a safety net for
+         requests that silently stop, e.g. a laptop waking from sleep).
+     It clears the moment the server answers again. Visitors without a profile
+     send no heartbeats, so they get a ping that records nothing (see check()).
+     Changes are announced with a DOM event. */
+
+  var reachable = true;          // did the last request get any answer from the server?
+  var pageStart = Date.now();
+  var lastAnswer = 0;            // when the server last answered anything
+
+  function announceConnection() {
+    try { document.documentElement.dispatchEvent(new CustomEvent('resume-tailor:connection', { bubbles: true })); } catch (e) { /* old browser: the screen also polls */ }
+  }
+
+  function setReachable(flag) {
+    if (flag) lastAnswer = Date.now();
+    if (reachable === flag) return;
+    reachable = flag;
+    announceConnection();
+  }
+
+  function offline() {
+    if (!requireOnline()) return false;
+    try { if (typeof navigator !== 'undefined' && navigator.onLine === false) return true; } catch (e) { /* ignore */ }
+    if (!reachable) return true;
+    var since = Date.now() - Math.max(lastAnswer, pageStart);
+    return since < -60000 || since > graceMs();   // clock set back counts as stale
+  }
+
+  /* Is the server there? For a visitor with no profile yet, who sends no
+     heartbeats: asks Supabase's auth health endpoint, which stores nothing. */
+  function ping() {
+    if (!cfg()) return Promise.resolve(false);
+    lastBeat = Date.now();
+    return getEndpoint().then(function (ep) {
+      var ctl = null, timer = null;
+      try { ctl = new AbortController(); } catch (e) { /* old browser */ }
+      var request = fetch(ep.url + '/auth/v1/health', { headers: { apikey: ep.key }, cache: 'no-store', signal: ctl ? ctl.signal : undefined });
+      var timeout = new Promise(function (resolve, reject) {
+        timer = setTimeout(function () { try { if (ctl) ctl.abort(); } catch (e) { /* ignore */ } reject(new Error('timed out')); }, RPC_TIMEOUT);
+      });
+      return Promise.race([request, timeout]).then(function () {
+        clearTimeout(timer); setReachable(true); return true;
+      }, function () {
+        clearTimeout(timer); setReachable(false); return false;
+      });
+    }, function () { return false; });
+  }
+
+  /* One connection check: the heartbeat when there is a profile (it also
+     carries the block answer), otherwise the ping. */
+  function check() {
+    return profile.id ? heartbeat() : ping();
+  }
+
+  function refreshAccess() {
+    try { if (window.RTAccess) window.RTAccess.refresh(); } catch (e) { /* guard not loaded */ }
+  }
+
+  function markVerified(id) {
+    if (!id) return;
+    var was = leaseExpired(id);
+    verified[id] = Date.now();
+    var keys = Object.keys(verified);
+    if (keys.length > 20) {   // keep it small: the newest 20 profiles
+      keys.sort(function (a, b) { return verified[a] - verified[b]; });
+      for (var i = 0; i < keys.length - 20; i++) delete verified[keys[i]];
+    }
+    writeJSON(localStorage, VERIFIED_KEY, verified);
+    if (was) { refreshAccess(); announceConnection(); }
+  }
+
   function setBlocked(id, flag) {
     if (!id || isBlocked(id) === !!flag) return;
     if (flag) blocked[id] = true; else delete blocked[id];
@@ -196,31 +308,51 @@
     return endpoint;
   }
 
-  /* Rejects with err.offline for network trouble, err.retry for server-side
-     trouble worth trying again, and neither for a request the server refused
-     (bad input, rate limit). */
+  /* Rejects with err.offline for network trouble (including no answer within
+     RPC_TIMEOUT), err.retry for server-side trouble worth trying again, and
+     neither for a request the server refused (bad input, rate limit).
+
+     The timeout matters: a request that never answers (flaky network, a
+     laptop waking from sleep) would otherwise hold the heartbeat forever, and
+     the tab would stop hearing that its profile had been blocked. */
   function rpc(name, body) {
     return getEndpoint().then(function (ep) {
       var payload = JSON.stringify(body);
-      return fetch(ep.url + '/rest/v1/rpc/' + name, {
+      var ctl = null, timer = null;
+      try { ctl = new AbortController(); } catch (e) { /* very old browser: no abort, timeout still applies */ }
+
+      var request = fetch(ep.url + '/rest/v1/rpc/' + name, {
         method: 'POST',
         headers: { apikey: ep.key, Authorization: 'Bearer ' + ep.key, 'Content-Type': 'application/json' },
         body: payload,
-        keepalive: payload.length < KEEPALIVE_MAX
+        keepalive: payload.length < KEEPALIVE_MAX,
+        signal: ctl ? ctl.signal : undefined
       }).then(function (res) {
-        return res.text().then(function (text) {
-          var data = null;
-          try { data = text ? JSON.parse(text) : null; } catch (e) { /* not JSON */ }
-          if (res.ok) return data;
-          var err = new Error((data && data.message) || ('HTTP ' + res.status));
-          err.code = data && data.code;
-          /* 404 = function not found: the site is newer than the database.
-             Keep the record (without using up attempts) until it is updated. */
-          err.missing = res.status === 404;
-          err.retry = res.status >= 500 || res.status === 429 || err.missing;
-          throw err;
-        });
+        return res.text().then(function (text) { return { res: res, text: text }; });
+      });
+      var timeout = new Promise(function (resolve, reject) {
+        timer = setTimeout(function () {
+          try { if (ctl) ctl.abort(); } catch (e) { /* ignore */ }
+          reject(new Error('timed out after ' + (RPC_TIMEOUT / 1000) + 's'));
+        }, RPC_TIMEOUT);
+      });
+
+      return Promise.race([request, timeout]).then(function (r) {
+        clearTimeout(timer);
+        setReachable(true);   // any answer, even a refusal, means the server is there
+        var res = r.res, data = null;
+        try { data = r.text ? JSON.parse(r.text) : null; } catch (e) { /* not JSON */ }
+        if (res.ok) return data;
+        var err = new Error((data && data.message) || ('HTTP ' + res.status));
+        err.code = data && data.code;
+        /* 404 = function not found: the site is newer than the database.
+           Keep the record (without using up attempts) until it is updated. */
+        err.missing = res.status === 404;
+        err.retry = res.status >= 500 || res.status === 429 || err.missing;
+        throw err;
       }, function (e) {
+        clearTimeout(timer);
+        setReachable(false);
         var err = new Error('network error: ' + (e && e.message));
         err.retry = err.offline = true;
         throw err;
@@ -249,6 +381,7 @@
     }).then(function (r) {
       confirmed = sent;
       setBlocked(sent.id, !!(r && r.blocked));
+      markVerified(sent.id);
       log('heartbeat ok');
       return true;
     }, function (e) {
@@ -339,7 +472,7 @@
     }).then(function (r) {
       writeJSON(localStorage, SYNCED_KEY, { id: pend.id, hash: pend.hash });
       if (stillPending()) { try { localStorage.removeItem(PENDING_PROFILE_KEY); } catch (e) { /* ignore */ } }
-      if (r) setBlocked(pend.id, !!r.blocked);
+      if (r) { setBlocked(pend.id, !!r.blocked); markVerified(pend.id); }
       log('profile stored');
     }, function (e) {
       if (e.retry || /unknown profile/.test(e.message)) { log('profile waits: ' + e.message); return; }   // next heartbeat retries
@@ -392,20 +525,26 @@
     return heartbeat();
   }
 
-  /* A database set up before p_client_key existed has the 5-argument
-     function only. Rather than wait for it to be updated, send without the
-     key; the server's 30-second duplicate check still applies. */
-  function withoutKey(body) {
+  /* A database set up by an older setup.sql has an older rt_log_generation:
+     without p_generated_at, or without p_client_key as well. Rather than wait
+     for it to be updated, drop the newest argument and try again; the
+     server's 30-second duplicate check still applies. */
+  var OPTIONAL_ARGS = ['p_generated_at', 'p_client_key'];   // newest first
+
+  function without(body, name) {
     var b = {}, k;
-    for (k in body) if (k !== 'p_client_key') b[k] = body[k];
+    for (k in body) if (k !== name) b[k] = body[k];
     return b;
   }
 
   function logRpc(body) {
     return rpc('rt_log_generation', body).catch(function (e) {
-      if (e.missing && 'p_client_key' in body) {
-        log('database has no p_client_key yet; sending without it');
-        return rpc('rt_log_generation', withoutKey(body));
+      if (!e.missing) throw e;
+      for (var i = 0; i < OPTIONAL_ARGS.length; i++) {
+        if (OPTIONAL_ARGS[i] in body) {
+          log('database lacks ' + OPTIONAL_ARGS[i] + '; sending without it');
+          return logRpc(without(body, OPTIONAL_ARGS[i]));
+        }
       }
       throw e;
     });
@@ -416,7 +555,7 @@
     return ensureProfile(item.body.p_profile_id).then(function () {
       return logRpc(item.body);
     }).then(function (r) {
-      if (r) setBlocked(item.body.p_profile_id, !!r.blocked);
+      if (r) { setBlocked(item.body.p_profile_id, !!r.blocked); markVerified(item.body.p_profile_id); }
       log('generation ' + (r && r.saved ? 'saved' : 'already saved'));
       return 'sent';
     }, function (e) {
@@ -509,10 +648,10 @@
     var text = JSON.stringify(json);
     if (text.length > MAX_RAW) json = { truncated: true, unparsed: text.slice(0, MAX_RAW) };
 
-    var key = uuid();
+    var key = uuid(), at = new Date().toISOString();
     addToOutbox({
       key: key,
-      at: new Date().toISOString(),
+      at: at,
       attempts: 0,
       body: {
         p_profile_id: p.id,
@@ -520,7 +659,8 @@
         p_company: str(ctx && ctx.company).slice(0, 300),
         p_role: str(resume.jobTitle).slice(0, 300),
         p_resume: json,
-        p_client_key: key
+        p_client_key: key,
+        p_generated_at: at   // when it was made, which may be well before it is delivered
       }
     });
     flushOutbox();
@@ -550,16 +690,22 @@
     if (!cfg()) return;
     // A profile saved before this existed (or changed while offline) goes up now.
     queueProfile(readJSON(localStorage, PROFILE_KEY, null));
-    heartbeat();   // also flushes anything left in the outbox from last time
+    check();   // the heartbeat also flushes anything left in the outbox from last time
     var every = Math.max(20, Number(cfg().heartbeatSeconds) || 60) * 1000;
-    setInterval(function () { if (Date.now() - lastBeat >= every - 1000) later(heartbeat); }, every);
+    setInterval(function () { if (Date.now() - lastBeat >= every - 1000) later(check); }, every);
     document.addEventListener('visibilitychange', function () {
-      if (document.visibilityState === 'visible' && Date.now() - lastBeat > 30000) later(heartbeat);
+      if (document.visibilityState === 'visible' && Date.now() - lastBeat > 30000) later(check);
     });
-    window.addEventListener('online', function () { later(heartbeat); });
+    window.addEventListener('online', function () { later(check); });
+    window.addEventListener('offline', announceConnection);
+    // Time passing alone can expire the lease, so re-check the tabs regularly.
+    if (requireOnline()) setInterval(refreshAccess, 15000);
   }
 
-  later(start, 3000);
+  /* Normally wait for the app to settle. When Preview is locked waiting for
+     the server, ask straight away so it unlocks as soon as possible. */
+  if (profile.id && leaseExpired(profile.id)) setTimeout(start, 0);
+  else later(start, 3000);
 
   /* ------------------------------------------------ console shortcut --- */
   /* Five quick clicks on the logo icon open the admin console. The bundle's
@@ -605,6 +751,9 @@
     isBlocked: isBlocked,
     profileId: function () { return profile.id; },
     heartbeat: heartbeat,
+    leaseExpired: leaseExpired,
+    offline: offline,
+    check: check,
     flush: flushOutbox
   };
 

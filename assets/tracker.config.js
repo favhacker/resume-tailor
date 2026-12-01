@@ -46,6 +46,22 @@ window.RT_TRACKER_CONFIG = {
      Moving the console means re-encrypting its new folder name here. */
   encryptedConsolePath: 'ztkDv-Wp8DHnNS-b-SrciMXpr5BNDthqi_Os-G-cYSK_CgfezX6ljhMTSKpNA557Cw',
 
+  /* Block offline use. A browser that cannot reach the server cannot hear
+     that its profile was blocked, so with this on the whole app - every tab -
+     is covered by the offline screen (assets/offline-screen.js) whenever:
+       - the browser is offline, or
+       - a request to the server gets no answer, or
+       - the server has not answered for offlineGraceMinutes (a safety net
+         for requests that silently stop).
+     It clears by itself as soon as the server answers again. Preview also
+     stays locked for a profile the server has not answered for within
+     offlineGraceMinutes, which covers switching to another profile.
+
+     Trade-off: if Supabase itself is down, nobody can use the app until it
+     is back. Set requireOnline: false to allow offline use again. */
+  requireOnline: true,
+  offlineGraceMinutes: 3,
+
   /* How often an open tab reports that it is still open. The admin console
      treats a session as active when it reported within the last 2 minutes. */
   heartbeatSeconds: 60

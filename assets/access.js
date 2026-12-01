@@ -13,6 +13,9 @@
  *   admin     - the profile was blocked from the admin console; tracker.js
  *               asks the server and caches the answer per profile id
  *   name      - the name cannot be anybody's name ("\", "123", "a", "asdf!!")
+ *   offline   - the server has not answered for this profile recently
+ *               (requireOnline in tracker.config.js), so a browser kept
+ *               offline cannot go on using Preview after being blocked
  *
  * Exposes:
  *
@@ -20,7 +23,7 @@
  *                                          profile is saved (every autosave)
  *   window.RTAccess.blockedTabs()        - ['preview'] etc, or [] when allowed
  *   window.RTAccess.isBlockedTab(id)     - convenience for one tab id
- *   window.RTAccess.reason()             - 'blocklist' | 'admin' | 'name' | null
+ *   window.RTAccess.reason()             - 'blocklist' | 'admin' | 'name' | 'offline' | null
  *   window.RTAccess.refresh()            - re-check, e.g. after the server answers
  *   window.RTAccess.isBlocked(name)      - the raw name test, for any caller
  *   window.RTAccess.fallbackTab()        - tab to fall back to when kicked out
@@ -589,12 +592,19 @@
     try { return !!(id && window.RTTracker && window.RTTracker.isBlocked(id)); } catch (e) { return false; }
   }
 
-  /* 'blocklist', 'admin', 'name', or null when the profile is fine. */
+  /* The server has not vouched for this profile recently enough; see
+     "online lease" in tracker.js. */
+  function unverified(id) {
+    try { return !!(window.RTTracker && window.RTTracker.leaseExpired && window.RTTracker.leaseExpired(id)); } catch (e) { return false; }
+  }
+
+  /* 'blocklist', 'admin', 'name', 'offline', or null when the profile is fine. */
   function reasonFor(p) {
     if (!cfg()) return null;
     if (isBlocked(p.name)) return 'blocklist';
     if (adminBlocked(p.id)) return 'admin';
     if (implausibleName(p.name)) return 'name';
+    if (unverified(p.id)) return 'offline';
     return null;
   }
 
@@ -694,7 +704,7 @@
     message: message,
     refresh: refresh,
     event: EVENT,
-    /* Why the current profile is blocked: 'blocklist', 'admin', 'name', null. */
+    /* Why the current profile is blocked: 'blocklist', 'admin', 'name', 'offline', null. */
     reason: function () { return currentReason; },
     /* Does this text fail the "could be a person's name" rule? Used by the
        Profile tab to explain itself; blank counts only when allowEmpty is off. */

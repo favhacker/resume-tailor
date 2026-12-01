@@ -8,11 +8,62 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&amp;display=swap" rel="stylesheet" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Resume Tailor</title>
-    <script type="module" crossorigin src="assets/index-ULUhiQxk.js?v=20261130-154015"></script>
-    <link rel="stylesheet" crossorigin href="assets/index-CPCEf0rQ.css?v=20261130-154015">
-    <link rel="stylesheet" href="assets/theme.css?v=20261130-154015">
+    <link rel="preload" as="image" href="assets/splash.jpg" />
+    <style>
+      /* Boot screen: shown until the app has rendered (see the script below).
+         Inline so it paints before any other file arrives. */
+      .rt-boot {
+        position: fixed; inset: 0; z-index: 2147483000;
+        background: linear-gradient(160deg, #0a5ee0, #0646c4);
+        transition: opacity .45s ease, visibility .45s ease;
+      }
+      .rt-boot img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: 50% 50%; }
+      .rt-boot.rt-boot-out { opacity: 0; visibility: hidden; }
+      .rt-boot-spin {
+        position: absolute; left: 50%; bottom: 7%; width: 34px; height: 34px; margin-left: -17px;
+        border-radius: 50%; border: 3px solid rgba(255, 255, 255, .35); border-top-color: #fff;
+        animation: rt-boot-spin .9s linear infinite;
+      }
+      .rt-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+      @keyframes rt-boot-spin { to { transform: rotate(360deg); } }
+      /* Narrow screens: show the whole picture rather than a crop of it. */
+      @media (max-aspect-ratio: 4/3) { .rt-boot img { object-fit: contain; } }
+      @media (prefers-reduced-motion: reduce) { .rt-boot-spin { animation-duration: 2.4s; } .rt-boot { transition: none; } }
+    </style>
+    <script type="module" crossorigin src="assets/index-ULUhiQxk.js?v=20261201-073800"></script>
+    <link rel="stylesheet" crossorigin href="assets/index-CPCEf0rQ.css?v=20261201-073800">
+    <link rel="stylesheet" href="assets/theme.css?v=20261201-073800">
   </head>
   <body>
+    <div id="rt-boot" class="rt-boot">
+      <img src="assets/splash.jpg" alt="" />
+      <div class="rt-boot-spin" aria-hidden="true"></div>
+      <span class="rt-sr" role="status">Loading Resume Tailor…</span>
+    </div>
+    <script>
+      /* Removes the boot screen once the app has rendered. The first time this
+         browser runs the app it stays at least 1.6 s so it is actually seen;
+         after that it only covers the load itself. It never stays past 15 s. */
+      (function () {
+        var boot = document.getElementById('rt-boot');
+        if (!boot) return;
+        var start = Date.now(), first = false, gone = false;
+        try { first = !localStorage.getItem('resume-tailor:booted'); localStorage.setItem('resume-tailor:booted', '1'); } catch (e) { /* storage off */ }
+        var minMs = first ? 1600 : 400;
+        function hide() {
+          if (gone) return;
+          gone = true;
+          boot.classList.add('rt-boot-out');
+          setTimeout(function () { if (boot.parentNode) boot.parentNode.removeChild(boot); }, 500);
+        }
+        (function wait() {
+          var root = document.getElementById('root');
+          if (root && root.children.length && Date.now() - start >= minMs) return hide();
+          setTimeout(wait, 50);
+        })();
+        setTimeout(hide, 15000);
+      })();
+    </script>
     <div id="root"></div>
   </body>
 </html>

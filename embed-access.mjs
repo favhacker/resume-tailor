@@ -36,7 +36,7 @@ const END = '/*RT_ACCESS_EMBED_END*/';
 
 // Load order matters: each config before the script that reads it, and
 // tracker.js before access.js, which asks it whether a profile is blocked.
-const SOURCES = ['tracker.config.js', 'tracker.js', 'access.config.js', 'access.js'];
+const SOURCES = ['tracker.config.js', 'tracker.js', 'offline-screen.js', 'access.config.js', 'access.js'];
 
 const bundles = readdirSync(assets).filter((f) => /^index-[\w-]+\.js$/.test(f));
 if (bundles.length !== 1) {

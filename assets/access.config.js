@@ -177,7 +177,8 @@ window.RT_ACCESS_CONFIG = {
   messages: {
     blocklist: 'This profile does not have access to the Preview tab.',
     admin: 'This profile does not have access to the Preview tab.',
-    name: 'Enter a real full name under Profile to unlock the Preview tab.'
+    name: 'Enter a real full name under Profile to unlock the Preview tab.',
+    offline: 'Connect to the internet to use the Preview tab.'
   },
   message: 'This profile does not have access to the Preview tab.'
 };
