@@ -257,27 +257,36 @@
 
   /* ------------------------------------------------------------ data --- */
 
-  function req(method, path, body, retried) {
+  /* With `count`, resolves to { rows, total }: total is every row matching the
+     filters, not just this page (null if the server didn't say). */
+  function req(method, path, body, retried, count) {
     return fresh().then(function () {
       var headers = { apikey: api.key, Authorization: 'Bearer ' + session.access_token };
       if (body !== undefined) headers['Content-Type'] = 'application/json';
       if (method === 'DELETE') headers.Prefer = 'return=minimal';
+      if (count) headers.Prefer = 'count=exact';
       return fetch(api.url + '/rest/v1/' + path, { method: method, headers: headers, body: body === undefined ? undefined : JSON.stringify(body) });
     }).then(function (res) {
-      if (res.status === 401 && !retried) return refresh().then(function () { return req(method, path, body, true); });
+      if (res.status === 401 && !retried) return refresh().then(function () { return req(method, path, body, true, count); });
       return res.text().then(function (t) {
         var j = null;
         try { j = t ? JSON.parse(t) : null; } catch (e) { /* empty */ }
         if (!res.ok) {
           if (res.status === 401) { signOut('Your session expired. Sign in again.'); throw new Error('Signed out.'); }
-          throw new Error((j && (j.message || j.msg)) || ('Request failed (' + res.status + ').'));
+          var err = new Error((j && (j.message || j.msg)) || ('Request failed (' + res.status + ').'));
+          err.status = res.status;
+          err.code = j && j.code;
+          throw err;
         }
-        return j;
+        if (!count) return j;
+        var m = /\/(\d+)$/.exec(res.headers.get('Content-Range') || '');
+        return { rows: j || [], total: m ? Number(m[1]) : null };
       });
     });
   }
 
   function get(path) { return req('GET', path); }
+  function getCounted(path) { return req('GET', path, undefined, false, true); }
   function rpc(name, args) { return req('POST', 'rpc/' + name, args || {}); }
 
   /* ----------------------------------------------------------- shell --- */
@@ -503,8 +512,121 @@
 
   /* ----------------------------------------------------- generations --- */
 
-  var genFilter = { q: '' };
+  /* Filters, kept while moving between pages. Text filters match anywhere in
+     the value, ignoring case; IP address matches from the start, so
+     "203.0.113" finds the whole block. */
+  var GEN_DEFAULTS = {
+    q: '', company: '', role: '', name: '', email: '', ip: '', text: '',
+    browser: '', os: '', when: 'any', from: '', to: '',
+    whileBlocked: 'all', profileNow: 'all', late: 'all', sort: 'newest', open: false
+  };
+  var genFilter = genDefaults();
   var GEN_PAGE = 50;
+  /* True once the database turns out to predate the generation_list view: the
+     page then reads the plain table and offers the filters that table allows. */
+  var genViewMissing = false;
+
+  //            key        label              column        match     needs the view
+  var GEN_TEXT = [
+    ['company', 'Company',         'company',     'contains', false],
+    ['role',    'Role',            'role',        'contains', false],
+    ['name',    'Name',            'full_name',   'contains', true],
+    ['email',   'Email',           'email',       'contains', true],
+    ['ip',      'IP address',      'ip',          'starts',   true],
+    ['text',    'Resume contains', 'resume_text', 'contains', true]
+  ];
+  var GEN_BROWSERS = [['', 'Any browser'], ['Chrome', 'Chrome'], ['Edge', 'Edge'], ['Firefox', 'Firefox'], ['Safari', 'Safari'], ['Opera', 'Opera'], ['Other', 'Other']];
+  var GEN_OS = [['', 'Any device'], ['Windows', 'Windows'], ['macOS', 'macOS'], ['iOS', 'iOS'], ['Android', 'Android'], ['Linux', 'Linux'], ['ChromeOS', 'ChromeOS'], ['Other', 'Other']];
+  var GEN_WHEN = [['any', 'Any time'], ['24h', 'Last 24 hours'], ['7d', 'Last 7 days'], ['30d', 'Last 30 days'], ['month', 'This month'], ['custom', 'Choose dates']];
+  var GEN_SORT = [['newest', 'Newest'], ['oldest', 'Oldest']];
+  var YES_NO = [['all', 'All'], ['yes', 'Yes'], ['no', 'No']];
+  var NOW_STATUS = [['all', 'All'], ['allowed', 'Allowed'], ['blocked', 'Blocked']];
+
+  function genDefaults() {
+    var f = {};
+    for (var k in GEN_DEFAULTS) f[k] = GEN_DEFAULTS[k];
+    return f;
+  }
+
+  function labelOf(options, v) {
+    for (var i = 0; i < options.length; i++) if (options[i][0] === v) return options[i][1];
+    return v;
+  }
+
+  /* The time range a filter asks for: { from, to } as Dates, either may be
+     missing. Chosen dates are whole days in the admin's time zone, "to"
+     included. */
+  function genRange(f) {
+    var now = Date.now(), day = 86400000;
+    if (f.when === '24h') return { from: new Date(now - day) };
+    if (f.when === '7d') return { from: new Date(now - 7 * day) };
+    if (f.when === '30d') return { from: new Date(now - 30 * day) };
+    if (f.when === 'month') { var d = new Date(now); return { from: new Date(d.getFullYear(), d.getMonth(), 1) }; }
+    if (f.when === 'custom') {
+      var at = function (s, add) {
+        var m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(s || '');
+        return m ? new Date(+m[1], +m[2] - 1, +m[3] + add) : null;
+      };
+      return { from: at(f.from, 0), to: at(f.to, 1) };
+    }
+    return {};
+  }
+
+  /* PostgREST filters for `f`. With view = false only the plain table's
+     columns are used. */
+  function genQuery(f, view) {
+    var p = [];
+    if (f.q) {
+      var v = quote('*' + f.q + '*');
+      var cols = view ? ['company', 'role', 'full_name', 'email'] : ['company', 'role'];
+      p.push('or=' + encodeURIComponent('(' + cols.map(function (c) { return c + '.ilike.' + v; }).join(',') + ')'));
+    }
+    GEN_TEXT.forEach(function (t) {
+      var val = f[t[0]];
+      if (!val || (t[4] && !view)) return;
+      p.push(t[2] + '=ilike.' + encodeURIComponent(t[3] === 'starts' ? val + '*' : '*' + val + '*'));
+    });
+    if (view && f.browser) p.push('browser=eq.' + encodeURIComponent(f.browser));
+    if (view && f.os) p.push('os=eq.' + encodeURIComponent(f.os));
+    var r = genRange(f), col = view ? 'made_at' : 'created_at';
+    if (r.from) p.push(col + '=gte.' + encodeURIComponent(r.from.toISOString()));
+    if (r.to) p.push(col + '=lt.' + encodeURIComponent(r.to.toISOString()));
+    if (f.whileBlocked !== 'all') p.push('profile_blocked=is.' + (f.whileBlocked === 'yes'));
+    if (view && f.profileNow !== 'all') p.push('profile_now_blocked=is.' + (f.profileNow === 'blocked'));
+    if (view && f.late !== 'all') p.push('late=is.' + (f.late === 'yes'));
+    return p.join('&');
+  }
+
+  /* Filters from the panel that are on, as [label, clear] pairs. */
+  function genActive(f, view) {
+    var out = [];
+    GEN_TEXT.forEach(function (t) {
+      if (f[t[0]] && (view || !t[4])) out.push([t[1] + ': ' + f[t[0]], function () { f[t[0]] = ''; }]);
+    });
+    if (view && f.browser) out.push(['Browser: ' + f.browser, function () { f.browser = ''; }]);
+    if (view && f.os) out.push(['Device: ' + f.os, function () { f.os = ''; }]);
+    if (f.when === 'custom') {
+      if (f.from || f.to) {
+        out.push([f.from && f.to ? (f.from === f.to ? 'On ' + f.from : f.from + ' to ' + f.to) : f.from ? 'From ' + f.from : 'Until ' + f.to,
+          function () { f.when = 'any'; f.from = ''; f.to = ''; }]);
+      }
+    } else if (f.when !== 'any') {
+      out.push([labelOf(GEN_WHEN, f.when), function () { f.when = 'any'; }]);
+    }
+    if (f.whileBlocked !== 'all') out.push([f.whileBlocked === 'yes' ? 'Made while blocked' : 'Not made while blocked', function () { f.whileBlocked = 'all'; }]);
+    if (view && f.profileNow !== 'all') out.push(['Profile now ' + f.profileNow, function () { f.profileNow = 'all'; }]);
+    if (view && f.late !== 'all') out.push([f.late === 'yes' ? 'Sent late' : 'Not sent late', function () { f.late = 'all'; }]);
+    return out;
+  }
+
+  var fieldSeq = 0;
+  function field(label, control) {
+    if (control.tagName === 'INPUT' || control.tagName === 'SELECT') {
+      control.id = 'f' + (++fieldSeq);
+      return h('div', { class: 'field' }, h('label', { for: control.id, text: label }), control);
+    }
+    return h('div', { class: 'field' }, h('span', { class: 'field-label', text: label }), control);
+  }
 
   /* Newest first, loaded GEN_PAGE at a time as the list is scrolled.
      Pages continue from the last row shown (created_at, then id), not from a
@@ -512,17 +634,118 @@
      into duplicates or gaps. */
   function renderGenerations() {
     view('#/generations', function (slot, guard) {
+      var f = genFilter;
+      var useView = !genViewMissing;
       var body = h('div', null, loading());
-      var search = h('input', { type: 'search', placeholder: 'Search company or role', value: genFilter.q, 'aria-label': 'Search company or role' });
-      var t = null;
-      var list = null;   // { tbody, seen, count, last, done, busy, seq }
+      var summary = h('span', { class: 'muted' });
+      var chips = h('div', { class: 'chips' });
+      var list = null;   // { tbody, seen, count, total, last, done, busy, error, seq }
       var listSeq = 0;
       var more = h('div', { class: 'more' });
       var observer = null;
 
+      /* ---- controls */
+
+      var debounced = function (el, key) {
+        var t = null;
+        el.addEventListener('input', function () {
+          clearTimeout(t);
+          t = setTimeout(function () { f[key] = el.value.trim(); changed(); }, 300);
+        });
+        return el;
+      };
+      var textBox = function (key, placeholder) {
+        return debounced(h('input', { type: 'text', value: f[key], placeholder: placeholder || '', autocomplete: 'off', spellcheck: 'false' }), key);
+      };
+      var picker = function (key, options, after) {
+        var el = h('select', null, options.map(function (o) { return h('option', { value: o[0], text: o[1] }); }));
+        el.value = f[key];
+        el.addEventListener('change', function () { f[key] = el.value; if (after) after(); changed(); });
+        return el;
+      };
+      var dateBox = function (key) {
+        var el = h('input', { type: 'date', value: f[key] });
+        el.addEventListener('change', function () { f[key] = el.value; changed(); });
+        return el;
+      };
+      var needsView = function (node) {
+        if (useView) return node;
+        [].forEach.call(node.querySelectorAll('input, select, button'), function (c) { c.disabled = true; });
+        node.classList.add('off');
+        node.title = 'Needs the latest database setup';
+        return node;
+      };
+
+      var search = debounced(h('input', {
+        type: 'search', value: f.q,
+        placeholder: useView ? 'Search company, role, name or email' : 'Search company or role',
+        'aria-label': useView ? 'Search company, role, name or email' : 'Search company or role'
+      }), 'q');
+
+      var fromField = field('From', dateBox('from'));
+      var toField = field('To', dateBox('to'));
+      var showDates = function () { fromField.hidden = toField.hidden = f.when !== 'custom'; };
+      showDates();
+
+      var panel = h('div', { class: 'filters', id: 'gen-filters', hidden: !f.open },
+        GEN_TEXT.map(function (t) {
+          var box = field(t[1], textBox(t[0], t[0] === 'ip' ? 'Starts with…' : ''));
+          return t[4] ? needsView(box) : box;
+        }),
+        needsView(field('Browser', picker('browser', GEN_BROWSERS))),
+        needsView(field('Device', picker('os', GEN_OS))),
+        field('When made', picker('when', GEN_WHEN, showDates)),
+        fromField, toField,
+        field('Made while blocked', segmented('Made while blocked', YES_NO, function () { return f.whileBlocked; }, function (v) { f.whileBlocked = v; changed(); })),
+        needsView(field('Profile now', segmented('Profile now', NOW_STATUS, function () { return f.profileNow; }, function (v) { f.profileNow = v; changed(); }))),
+        needsView(field('Sent late', segmented('Sent late', YES_NO, function () { return f.late; }, function (v) { f.late = v; changed(); }))),
+        useView ? null : h('p', { class: 'note', text: 'Name, email, IP address, browser, device, resume text, profile status and late filters need the latest database setup. Re-run supabase/setup.sql in the Supabase SQL Editor to turn them on.' }));
+
+      var toggle = h('button', {
+        type: 'button', class: 'ghost', 'aria-controls': 'gen-filters', 'aria-expanded': String(f.open),
+        onclick: function () {
+          f.open = !f.open;
+          panel.hidden = !f.open;
+          toggle.setAttribute('aria-expanded', String(f.open));
+        }
+      });
+      var clearAll = h('button', {
+        type: 'button', class: 'ghost', text: 'Clear all',
+        onclick: function () {
+          var keep = { sort: f.sort, open: f.open };
+          genFilter = genDefaults();
+          genFilter.sort = keep.sort;
+          genFilter.open = keep.open;
+          renderGenerations();
+        }
+      });
+
+      var drawChips = function () {
+        var on = genActive(f, useView);
+        toggle.textContent = on.length ? 'Filters (' + on.length + ')' : 'Filters';
+        clearAll.hidden = !on.length && !f.q;
+        chips.textContent = '';
+        append(chips, on.map(function (a) {
+          return h('button', {
+            type: 'button', class: 'chip', title: 'Remove this filter', 'aria-label': 'Remove filter: ' + a[0],
+            onclick: function () { a[1](); renderGenerations(); }
+          }, a[0], h('span', { 'aria-hidden': 'true', text: ' ×' }));
+        }));
+      };
+
+      var changed = function () { drawChips(); reset(); };
+
+      /* ---- list */
+
       var row = function (r) {
-        return h('tr', null, [link('#/g/' + r.id, fmtTime(madeAt(r))), link('#/p/' + r.profile_id, nameOf(r.profiles && r.profiles.full_name)),
-          r.company || '', r.role || '', r.profile_blocked ? badge('While blocked', 'bad') : ''].map(function (cell) { return h('td', null, cell); }));
+        var cells = [link('#/g/' + r.id, fmtTime(madeAt(r))),
+          link('#/p/' + r.profile_id, nameOf(useView ? r.full_name : r.profiles && r.profiles.full_name)),
+          r.company || '', r.role || ''];
+        if (useView) cells.push(r.ip || '', r.browser ? r.browser + (r.os ? ' · ' + r.os : '') : '');
+        cells.push(h('span', { class: 'flags' },
+          r.profile_blocked ? badge('While blocked', 'bad') : null,
+          lateBy(r) ? badge('Sent late', 'late') : null));
+        return h('tr', null, cells.map(function (cell) { return h('td', null, cell); }));
       };
 
       var footer = function () {
@@ -536,9 +759,15 @@
         } else if (list.done) {
           if (list.count) append(more, [h('span', { class: 'muted', text: list.count === 1 ? '1 resume shown. That is all.' : 'All ' + list.count + ' resumes shown.' })]);
         } else if (list.count) {
-          append(more, [h('span', { class: 'muted', text: list.count + ' shown' }),
+          append(more, [h('span', { class: 'muted', text: list.count + (list.total != null ? ' of ' + list.total : '') + ' shown' }),
             h('button', { type: 'button', class: 'ghost', text: 'Load more', onclick: function () { page(); } })]);
         }
+      };
+
+      var showTotal = function () {
+        if (!list || list.total == null) { summary.textContent = ''; return; }
+        var filtered = f.q || genActive(f, useView).length;
+        summary.textContent = list.total + (list.total === 1 ? ' resume' : ' resumes') + (filtered ? ' match' + (list.total === 1 ? 'es' : '') : '');
       };
 
       /* Loads the page after the last row shown. */
@@ -547,20 +776,23 @@
         if (!l || l.busy || l.done || l.error) return;
         l.busy = true;
         footer();
-        var q = 'generations?select=id,created_at,generated_at,company,role,profile_blocked,profile_id,profiles(full_name)'
-          + '&order=created_at.desc,id.desc&limit=' + GEN_PAGE;
-        if (genFilter.q) {
-          var v = quote('*' + genFilter.q + '*');
-          q += '&or=' + encodeURIComponent('(company.ilike.' + v + ',role.ilike.' + v + ')');
-        }
+        var asc = f.sort === 'oldest', dir = asc ? 'asc' : 'desc', op = asc ? 'gt' : 'lt';
+        var q = (useView
+          ? 'generation_list?select=id,created_at,generated_at,company,role,profile_blocked,profile_id,full_name,ip,browser,os'
+          : 'generations?select=id,created_at,generated_at,company,role,profile_blocked,profile_id,profiles(full_name)')
+          + '&order=created_at.' + dir + ',id.' + dir + '&limit=' + GEN_PAGE;
+        var filters = genQuery(f, useView);
+        if (filters) q += '&' + filters;
         if (l.last) {
           var at = quote(l.last.created_at);
-          q += '&and=' + encodeURIComponent('(or(created_at.lt.' + at + ',and(created_at.eq.' + at + ',id.lt.' + l.last.id + ')))');
+          q += '&and=' + encodeURIComponent('(or(created_at.' + op + '.' + at + ',and(created_at.eq.' + at + ',id.' + op + '.' + l.last.id + ')))');
         }
-        get(q).then(guard(function (rows) {
-          if (l.seq !== listSeq) return;   // the search changed meanwhile
+        var first = !l.last;
+        (first ? getCounted(q) : get(q).then(function (rows) { return { rows: rows, total: null }; })).then(guard(function (res) {
+          if (l.seq !== listSeq) return;   // the filters changed meanwhile
           l.busy = false;
-          rows = rows || [];
+          var rows = res.rows || [];
+          if (first) { l.total = res.total; showTotal(); }
           if (rows.length) l.last = rows[rows.length - 1];
           if (rows.length < GEN_PAGE) l.done = true;
           var shown = visible(rows, 'profile_id', 'id').filter(function (r) {
@@ -570,11 +802,12 @@
           });
           if (!l.tbody) {
             if (!shown.length && l.done) {
-              fill(body, h('p', { class: 'empty', text: genFilter.q ? 'No resumes match.' : 'No resumes generated yet.' }));
+              fill(body, h('p', { class: 'empty', text: f.q || genActive(f, useView).length ? 'No resumes match.' : 'No resumes generated yet.' }));
             } else {
+              var cols = useView ? ['Time', 'Name', 'Company', 'Role', 'IP address', 'Browser', ''] : ['Time', 'Name', 'Company', 'Role', ''];
               l.tbody = h('tbody');
               fill(body, h('div', { class: 'scroll' }, h('table', null,
-                h('thead', null, h('tr', null, ['Time', 'Name', 'Company', 'Role', ''].map(function (c) { return h('th', { text: c }); }))),
+                h('thead', null, h('tr', null, cols.map(function (c) { return h('th', { text: c }); }))),
                 l.tbody)));
             }
           }
@@ -587,6 +820,12 @@
         }), guard(function (e) {
           if (l.seq !== listSeq) return;
           l.busy = false;
+          // The database predates the view: switch to the plain table.
+          if (useView && first && (e.code === 'PGRST205' || e.code === '42P01' || e.status === 404)) {
+            genViewMissing = true;
+            renderGenerations();
+            return;
+          }
           if (!l.tbody) { fill(body, errorBox(e)); l.done = true; return; }
           l.error = 'Could not load more: ' + ((e && e.message) || e);
           footer();
@@ -610,19 +849,21 @@
       }
 
       var reset = function () {
-        list = { tbody: null, seen: {}, count: 0, last: null, done: false, busy: false, error: null, seq: ++listSeq };
+        list = { tbody: null, seen: {}, count: 0, total: null, last: null, done: false, busy: false, error: null, seq: ++listSeq };
+        summary.textContent = '';
         fill(body, loading());
         more.textContent = '';
         page();
       };
 
-      search.addEventListener('input', function () {
-        clearTimeout(t);
-        t = setTimeout(function () { genFilter.q = search.value.trim(); reset(); }, 300);
-      });
+      drawChips();
       fill(slot, h('section', null,
-        h('div', { class: 'head' }, h('h1', { text: 'Generations' })),
-        h('div', { class: 'tools' }, search),
+        h('div', { class: 'head' }, h('h1', { text: 'Generations' }), summary),
+        h('div', { class: 'tools' }, search,
+          segmented('Sort', GEN_SORT, function () { return f.sort; }, function (v) { f.sort = v; reset(); }),
+          toggle, clearAll),
+        panel,
+        chips,
         body,
         more));
       reset();
