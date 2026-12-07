@@ -143,6 +143,13 @@ select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .login h1 { margin-bottom: .75rem; }
 .login label { font-weight: 600; font-size: .85rem; margin-top: .4rem; }
 .login button { margin-top: 1rem; }
+.login .tools button { margin-top: 0; }
+.login .switch { margin: .9rem 0 0; color: var(--muted); font-size: .9rem; }
+.notice { background: var(--ok-bg); color: var(--ok); padding: .6rem .8rem; border-radius: var(--radius); margin: 0 0 .5rem; }
+.role-tag {
+  margin-left: .5rem; font-size: .7rem; font-weight: 600; text-transform: uppercase; letter-spacing: .04em;
+  background: var(--live-bg); color: var(--live); padding: .1rem .45rem; border-radius: 999px; vertical-align: middle;
+}
 
 /* ---- tables */
 .scroll { overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }

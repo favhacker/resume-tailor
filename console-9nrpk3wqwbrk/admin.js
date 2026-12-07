@@ -5,6 +5,12 @@
  * Supabase by rt_is_admin, never named here) can read it or block profiles.
  * A visitor who finds this page sees a sign-in form and nothing else.
  *
+ * Moderators: anyone can create an account here; it sees nothing until the
+ * admin approves it (Moderators tab). An approved moderator gets a smaller
+ * console - My people and Generations - fed by the mod_* views, which return
+ * only the people the admin assigned to them, without IPs, browsers or block
+ * status. The database enforces all of that; this file only draws it.
+ *
  * The Supabase url and publishable key come encrypted from
  * ../assets/tracker.config.js and are decrypted with its urlKey.
  *
@@ -26,6 +32,10 @@
   var session = null;    // { access_token, refresh_token, expires_at }
   var timers = [];
   var renderSeq = 0;
+  /* Once signed in: 'admin', 'moderator' (sees only assigned people, changes
+     nothing) or 'pending' (a new account waiting for the admin's approval).
+     Only a display choice: the database enforces the same rules itself. */
+  var role = null;
 
   /* ------------------------------------------------ background changes --- */
 
@@ -244,14 +254,60 @@
     return refresh();
   }
 
+  /* Creates a moderator account. Resolves to a session, or null when Supabase
+     still asks for email confirmation first. */
+  function signUp(name, email, password) {
+    return fetch(api.url + '/auth/v1/signup', {
+      method: 'POST',
+      headers: { apikey: api.key, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: email, password: password, data: { name: name } })
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (j) {
+        if (!res.ok) {
+          var code = j.error_code || j.code;
+          if (code === 'user_already_exists' || /already registered/i.test(j.msg || '')) throw new Error('An account with this email already exists. Sign in instead.');
+          if (code === 'signup_disabled' || /signups not allowed/i.test(j.msg || '')) throw new Error('New accounts are turned off right now. Ask the admin.');
+          throw new Error(j.error_description || j.msg || j.message || 'Could not create the account.');
+        }
+        return j.access_token ? fromToken(j) : null;
+      });
+    });
+  }
+
+  /* Who the signed-in account is. A database from before moderators existed
+     only knows the admin check. */
+  function whoami() {
+    return rpc('rt_whoami').then(function (r) { return (r && r.role) || 'none'; }, function (e) {
+      if (e && (e.code === 'PGRST202' || e.status === 404)) {
+        return rpc('rt_is_admin').then(function (ok) { return ok === true ? 'admin' : 'none'; });
+      }
+      throw e;
+    });
+  }
+
+  function enter(r) {
+    role = r === 'admin' || r === 'moderator' || r === 'pending' ? r : null;
+    if (r === 'pending') { renderPending(); return; }
+    if (!role) {
+      signOut(r === 'removed' ? 'The admin has removed this account.' : 'This account has no access.');
+      return;
+    }
+    var home = role === 'admin' ? '#/active' : '#/people';
+    if (!location.hash || location.hash === '#') location.hash = home; else route();
+  }
+
   function signOut(message) {
     var token = session && session.access_token;
+    role = null;
+    genFilter = genDefaults();
     saveSession(null);
     if (token) {
       fetch(api.url + '/auth/v1/logout', { method: 'POST', headers: { apikey: api.key, Authorization: 'Bearer ' + token } })
         .catch(function () { /* already signed out locally */ });
     }
-    location.hash = '';
+    // Drop the page address without a hashchange, which would redraw the
+    // sign-in form and lose `message`.
+    try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { location.hash = ''; }
     renderLogin(message);
   }
 
@@ -295,13 +351,16 @@
     while (timers.length) clearInterval(timers.pop());
   }
 
-  var TABS = [['#/active', 'Active now'], ['#/profiles', 'Profiles'], ['#/generations', 'Generations']];
+  var TABS = {
+    admin: [['#/active', 'Active now'], ['#/profiles', 'Profiles'], ['#/generations', 'Generations'], ['#/moderators', 'Moderators']],
+    moderator: [['#/people', 'My people'], ['#/generations', 'Generations']]
+  };
 
   function shell(current, content) {
     return h('div', { class: 'shell' },
       h('header', { class: 'top' },
-        h('strong', { class: 'brand', text: 'Console' }),
-        h('nav', null, TABS.map(function (t) {
+        h('strong', { class: 'brand' }, 'Console', role === 'moderator' ? h('span', { class: 'role-tag', text: 'Moderator' }) : null),
+        h('nav', null, (TABS[role] || []).map(function (t) {
           return h('a', { href: t[0], class: current === t[0] ? 'on' : '', text: t[1] });
         })),
         h('button', { class: 'ghost', type: 'button', text: 'Sign out', onclick: function () { signOut(); } })),
@@ -328,9 +387,11 @@
 
   /* ----------------------------------------------------------- login --- */
 
-  function renderLogin(message) {
+  /* message: an error to show; info: a plain notice (e.g. after sign-up). */
+  function renderLogin(message, info) {
     clearTimers();
     var err = h('p', { class: 'error', role: 'alert', hidden: !message, text: message || '' });
+    var notice = info ? h('p', { class: 'notice', role: 'status', text: info }) : null;
     var email = h('input', { type: 'email', autocomplete: 'username', required: true, id: 'email' });
     var pass = h('input', { type: 'password', autocomplete: 'current-password', required: true, id: 'pass' });
     var btn = h('button', { type: 'submit', text: 'Sign in' });
@@ -341,24 +402,84 @@
         if (!email.value.trim() || !pass.value) { err.textContent = 'Enter your email and password.'; err.hidden = false; return; }
         btn.disabled = true; btn.textContent = 'Signing in…'; err.hidden = true;
         authCall('password', { email: email.value.trim(), password: pass.value })
-          .then(function (s) { saveSession(s); return rpc('rt_is_admin'); })
-          .then(function (ok) {
-            if (ok !== true) { signOut('This account has no access.'); return; }
-            pass.value = '';
-            if (!location.hash || location.hash === '#') location.hash = '#/active'; else route();
-          })
+          .then(function (s) { saveSession(s); return whoami(); })
+          .then(function (r) { pass.value = ''; enter(r); })
           .catch(function (e2) {
-            err.textContent = e2.message === 'Invalid login credentials' ? 'Wrong email or password.' : e2.message;
+            err.textContent = e2.message === 'Invalid login credentials' ? 'Wrong email or password.'
+              : e2.message === 'Email not confirmed' ? 'Confirm your email first: open the link Supabase sent you.' : e2.message;
             err.hidden = false; btn.disabled = false; btn.textContent = 'Sign in';
           });
       }
     },
       h('h1', { text: 'Sign in' }),
+      notice,
       h('label', { for: 'email', text: 'Email' }), email,
       h('label', { for: 'pass', text: 'Password' }), pass,
-      err, btn);
+      err, btn,
+      h('p', { class: 'switch' }, 'Moderator without an account? ',
+        h('a', { href: '#', text: 'Create one', onclick: function (e) { e.preventDefault(); renderSignup(); } })));
     mount(h('div', { class: 'center' }, form));
     email.focus();
+  }
+
+  function renderSignup() {
+    clearTimers();
+    var err = h('p', { class: 'error', role: 'alert', hidden: true });
+    var name = h('input', { type: 'text', autocomplete: 'name', required: true, id: 'name', maxlength: '120' });
+    var email = h('input', { type: 'email', autocomplete: 'username', required: true, id: 'email' });
+    var pass = h('input', { type: 'password', autocomplete: 'new-password', required: true, id: 'pass', minlength: '8' });
+    var pass2 = h('input', { type: 'password', autocomplete: 'new-password', required: true, id: 'pass2' });
+    var btn = h('button', { type: 'submit', text: 'Create account' });
+    var fail = function (m) { err.textContent = m; err.hidden = false; btn.disabled = false; btn.textContent = 'Create account'; };
+    var form = h('form', {
+      class: 'login', novalidate: true,
+      onsubmit: function (e) {
+        e.preventDefault();
+        var n = name.value.trim(), em = email.value.trim();
+        if (!n) return fail('Enter your name.');
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em)) return fail('Enter a valid email address.');
+        if (pass.value.length < 8) return fail('Use a password of at least 8 characters.');
+        if (pass.value !== pass2.value) return fail('The two passwords are different.');
+        btn.disabled = true; btn.textContent = 'Creating…'; err.hidden = true;
+        signUp(n, em, pass.value).then(function (s) {
+          pass.value = pass2.value = '';
+          if (!s) { renderLogin(null, 'Account created. Open the confirmation link sent to ' + em + ', then sign in.'); return; }
+          saveSession(s);
+          return whoami().then(enter);
+        }).catch(function (e2) { fail(e2.message); });
+      }
+    },
+      h('h1', { text: 'Create a moderator account' }),
+      h('p', { class: 'muted', text: 'The admin approves new accounts and chooses which people you can see.' }),
+      h('label', { for: 'name', text: 'Your name' }), name,
+      h('label', { for: 'email', text: 'Email' }), email,
+      h('label', { for: 'pass', text: 'Password (at least 8 characters)' }), pass,
+      h('label', { for: 'pass2', text: 'Password again' }), pass2,
+      err, btn,
+      h('p', { class: 'switch' }, 'Have an account? ',
+        h('a', { href: '#', text: 'Sign in', onclick: function (e) { e.preventDefault(); renderLogin(); } })));
+    mount(h('div', { class: 'center' }, form));
+    name.focus();
+  }
+
+  /* A new account the admin hasn't approved yet. Checks again every 30 s. */
+  function renderPending() {
+    clearTimers();
+    var note = h('p', { class: 'muted', 'aria-live': 'polite' });
+    var check = function (manual) {
+      whoami().then(function (r) {
+        if (r !== 'pending') { enter(r); return; }
+        if (manual) note.textContent = 'Still waiting - checked at ' + fmtTime(new Date().toISOString()).slice(11) + '.';
+      }, function (e) { if (manual) note.textContent = (e && e.message) || String(e); });
+    };
+    mount(h('div', { class: 'center' }, h('div', { class: 'login' },
+      h('h1', { text: 'Waiting for approval' }),
+      h('p', { text: 'Your moderator account is created. The admin needs to approve it and assign people to you before anything shows here.' }),
+      note,
+      h('div', { class: 'tools' },
+        h('button', { type: 'button', text: 'Check again', onclick: function () { check(true); } }),
+        h('button', { type: 'button', class: 'ghost', text: 'Sign out', onclick: function () { signOut(); } })))));
+    timers.push(setInterval(function () { check(false); }, 30000));
   }
 
   /* ---------------------------------------------------------- active --- */
@@ -526,14 +647,24 @@
      page then reads the plain table and offers the filters that table allows. */
   var genViewMissing = false;
 
-  //            key        label              column        match     needs the view
+  /* Who may use a filter. caps = { view: the joined view is available,
+     admin: signed in as the admin (a moderator gets only levels 0 and 1). */
+  var ANY = 0, VIEW = 1, ADMIN_VIEW = 2, ADMIN = 3;
+  function genCan(level, caps) {
+    if (level === VIEW) return caps.view;
+    if (level === ADMIN_VIEW) return caps.view && caps.admin;
+    if (level === ADMIN) return caps.admin;
+    return true;
+  }
+
+  //            key        label              column        match       who
   var GEN_TEXT = [
-    ['company', 'Company',         'company',     'contains', false],
-    ['role',    'Role',            'role',        'contains', false],
-    ['name',    'Name',            'full_name',   'contains', true],
-    ['email',   'Email',           'email',       'contains', true],
-    ['ip',      'IP address',      'ip',          'starts',   true],
-    ['text',    'Resume contains', 'resume_text', 'contains', true]
+    ['company', 'Company',         'company',     'contains', ANY],
+    ['role',    'Role',            'role',        'contains', ANY],
+    ['name',    'Name',            'full_name',   'contains', VIEW],
+    ['email',   'Email',           'email',       'contains', VIEW],
+    ['ip',      'IP address',      'ip',          'starts',   ADMIN_VIEW],
+    ['text',    'Resume contains', 'resume_text', 'contains', VIEW]
   ];
   var GEN_BROWSERS = [['', 'Any browser'], ['Chrome', 'Chrome'], ['Edge', 'Edge'], ['Firefox', 'Firefox'], ['Safari', 'Safari'], ['Opera', 'Opera'], ['Other', 'Other']];
   var GEN_OS = [['', 'Any device'], ['Windows', 'Windows'], ['macOS', 'macOS'], ['iOS', 'iOS'], ['Android', 'Android'], ['Linux', 'Linux'], ['ChromeOS', 'ChromeOS'], ['Other', 'Other']];
@@ -572,39 +703,40 @@
     return {};
   }
 
-  /* PostgREST filters for `f`. With view = false only the plain table's
-     columns are used. */
-  function genQuery(f, view) {
+  /* PostgREST filters for `f`, using only what `caps` allows. */
+  function genQuery(f, caps) {
     var p = [];
     if (f.q) {
       var v = quote('*' + f.q + '*');
-      var cols = view ? ['company', 'role', 'full_name', 'email'] : ['company', 'role'];
+      var cols = caps.view ? ['company', 'role', 'full_name', 'email'] : ['company', 'role'];
       p.push('or=' + encodeURIComponent('(' + cols.map(function (c) { return c + '.ilike.' + v; }).join(',') + ')'));
     }
     GEN_TEXT.forEach(function (t) {
       var val = f[t[0]];
-      if (!val || (t[4] && !view)) return;
+      if (!val || !genCan(t[4], caps)) return;
       p.push(t[2] + '=ilike.' + encodeURIComponent(t[3] === 'starts' ? val + '*' : '*' + val + '*'));
     });
-    if (view && f.browser) p.push('browser=eq.' + encodeURIComponent(f.browser));
-    if (view && f.os) p.push('os=eq.' + encodeURIComponent(f.os));
-    var r = genRange(f), col = view ? 'made_at' : 'created_at';
+    var full = genCan(ADMIN_VIEW, caps);
+    if (full && f.browser) p.push('browser=eq.' + encodeURIComponent(f.browser));
+    if (full && f.os) p.push('os=eq.' + encodeURIComponent(f.os));
+    var r = genRange(f), col = caps.view ? 'made_at' : 'created_at';
     if (r.from) p.push(col + '=gte.' + encodeURIComponent(r.from.toISOString()));
     if (r.to) p.push(col + '=lt.' + encodeURIComponent(r.to.toISOString()));
-    if (f.whileBlocked !== 'all') p.push('profile_blocked=is.' + (f.whileBlocked === 'yes'));
-    if (view && f.profileNow !== 'all') p.push('profile_now_blocked=is.' + (f.profileNow === 'blocked'));
-    if (view && f.late !== 'all') p.push('late=is.' + (f.late === 'yes'));
+    if (caps.admin && f.whileBlocked !== 'all') p.push('profile_blocked=is.' + (f.whileBlocked === 'yes'));
+    if (full && f.profileNow !== 'all') p.push('profile_now_blocked=is.' + (f.profileNow === 'blocked'));
+    if (full && f.late !== 'all') p.push('late=is.' + (f.late === 'yes'));
     return p.join('&');
   }
 
   /* Filters from the panel that are on, as [label, clear] pairs. */
-  function genActive(f, view) {
+  function genActive(f, caps) {
     var out = [];
+    var full = genCan(ADMIN_VIEW, caps);
     GEN_TEXT.forEach(function (t) {
-      if (f[t[0]] && (view || !t[4])) out.push([t[1] + ': ' + f[t[0]], function () { f[t[0]] = ''; }]);
+      if (f[t[0]] && genCan(t[4], caps)) out.push([t[1] + ': ' + f[t[0]], function () { f[t[0]] = ''; }]);
     });
-    if (view && f.browser) out.push(['Browser: ' + f.browser, function () { f.browser = ''; }]);
-    if (view && f.os) out.push(['Device: ' + f.os, function () { f.os = ''; }]);
+    if (full && f.browser) out.push(['Browser: ' + f.browser, function () { f.browser = ''; }]);
+    if (full && f.os) out.push(['Device: ' + f.os, function () { f.os = ''; }]);
     if (f.when === 'custom') {
       if (f.from || f.to) {
         out.push([f.from && f.to ? (f.from === f.to ? 'On ' + f.from : f.from + ' to ' + f.to) : f.from ? 'From ' + f.from : 'Until ' + f.to,
@@ -613,9 +745,9 @@
     } else if (f.when !== 'any') {
       out.push([labelOf(GEN_WHEN, f.when), function () { f.when = 'any'; }]);
     }
-    if (f.whileBlocked !== 'all') out.push([f.whileBlocked === 'yes' ? 'Made while blocked' : 'Not made while blocked', function () { f.whileBlocked = 'all'; }]);
-    if (view && f.profileNow !== 'all') out.push(['Profile now ' + f.profileNow, function () { f.profileNow = 'all'; }]);
-    if (view && f.late !== 'all') out.push([f.late === 'yes' ? 'Sent late' : 'Not sent late', function () { f.late = 'all'; }]);
+    if (caps.admin && f.whileBlocked !== 'all') out.push([f.whileBlocked === 'yes' ? 'Made while blocked' : 'Not made while blocked', function () { f.whileBlocked = 'all'; }]);
+    if (full && f.profileNow !== 'all') out.push(['Profile now ' + f.profileNow, function () { f.profileNow = 'all'; }]);
+    if (full && f.late !== 'all') out.push([f.late === 'yes' ? 'Sent late' : 'Not sent late', function () { f.late = 'all'; }]);
     return out;
   }
 
@@ -631,11 +763,15 @@
   /* Newest first, loaded GEN_PAGE at a time as the list is scrolled.
      Pages continue from the last row shown (created_at, then id), not from a
      row count, so resumes arriving or deleted meanwhile never shift the list
-     into duplicates or gaps. */
+     into duplicates or gaps.
+     A moderator gets the same page over mod_generations: only their people,
+     and only the filters that don't reveal IPs, browsers or block status. */
   function renderGenerations() {
     view('#/generations', function (slot, guard) {
       var f = genFilter;
-      var useView = !genViewMissing;
+      var mod = role === 'moderator';
+      var caps = { view: mod || !genViewMissing, admin: !mod };
+      var useView = caps.view;
       var body = h('div', null, loading());
       var summary = h('span', { class: 'muted' });
       var chips = h('div', { class: 'chips' });
@@ -668,19 +804,19 @@
         el.addEventListener('change', function () { f[key] = el.value; changed(); });
         return el;
       };
-      var needsView = function (node) {
-        if (useView) return node;
+      /* A control for `level`: left out for a moderator who may not use it,
+         greyed out for the admin when the database needs updating first. */
+      var gate = function (level, node) {
+        if (mod && !genCan(level, caps)) return null;
+        if (genCan(level, caps)) return node;
         [].forEach.call(node.querySelectorAll('input, select, button'), function (c) { c.disabled = true; });
         node.classList.add('off');
         node.title = 'Needs the latest database setup';
         return node;
       };
 
-      var search = debounced(h('input', {
-        type: 'search', value: f.q,
-        placeholder: useView ? 'Search company, role, name or email' : 'Search company or role',
-        'aria-label': useView ? 'Search company, role, name or email' : 'Search company or role'
-      }), 'q');
+      var searchLabel = useView ? 'Search company, role, name or email' : 'Search company or role';
+      var search = debounced(h('input', { type: 'search', value: f.q, placeholder: searchLabel, 'aria-label': searchLabel }), 'q');
 
       var fromField = field('From', dateBox('from'));
       var toField = field('To', dateBox('to'));
@@ -688,17 +824,14 @@
       showDates();
 
       var panel = h('div', { class: 'filters', id: 'gen-filters', hidden: !f.open },
-        GEN_TEXT.map(function (t) {
-          var box = field(t[1], textBox(t[0], t[0] === 'ip' ? 'Starts with…' : ''));
-          return t[4] ? needsView(box) : box;
-        }),
-        needsView(field('Browser', picker('browser', GEN_BROWSERS))),
-        needsView(field('Device', picker('os', GEN_OS))),
+        GEN_TEXT.map(function (t) { return gate(t[4], field(t[1], textBox(t[0], t[0] === 'ip' ? 'Starts with…' : ''))); }),
+        gate(ADMIN_VIEW, field('Browser', picker('browser', GEN_BROWSERS))),
+        gate(ADMIN_VIEW, field('Device', picker('os', GEN_OS))),
         field('When made', picker('when', GEN_WHEN, showDates)),
         fromField, toField,
-        field('Made while blocked', segmented('Made while blocked', YES_NO, function () { return f.whileBlocked; }, function (v) { f.whileBlocked = v; changed(); })),
-        needsView(field('Profile now', segmented('Profile now', NOW_STATUS, function () { return f.profileNow; }, function (v) { f.profileNow = v; changed(); }))),
-        needsView(field('Sent late', segmented('Sent late', YES_NO, function () { return f.late; }, function (v) { f.late = v; changed(); }))),
+        gate(ADMIN, field('Made while blocked', segmented('Made while blocked', YES_NO, function () { return f.whileBlocked; }, function (v) { f.whileBlocked = v; changed(); }))),
+        gate(ADMIN_VIEW, field('Profile now', segmented('Profile now', NOW_STATUS, function () { return f.profileNow; }, function (v) { f.profileNow = v; changed(); }))),
+        gate(ADMIN_VIEW, field('Sent late', segmented('Sent late', YES_NO, function () { return f.late; }, function (v) { f.late = v; changed(); }))),
         useView ? null : h('p', { class: 'note', text: 'Name, email, IP address, browser, device, resume text, profile status and late filters need the latest database setup. Re-run supabase/setup.sql in the Supabase SQL Editor to turn them on.' }));
 
       var toggle = h('button', {
@@ -721,7 +854,7 @@
       });
 
       var drawChips = function () {
-        var on = genActive(f, useView);
+        var on = genActive(f, caps);
         toggle.textContent = on.length ? 'Filters (' + on.length + ')' : 'Filters';
         clearAll.hidden = !on.length && !f.q;
         chips.textContent = '';
@@ -738,13 +871,19 @@
       /* ---- list */
 
       var row = function (r) {
-        var cells = [link('#/g/' + r.id, fmtTime(madeAt(r))),
-          link('#/p/' + r.profile_id, nameOf(useView ? r.full_name : r.profiles && r.profiles.full_name)),
-          r.company || '', r.role || ''];
-        if (useView) cells.push(r.ip || '', r.browser ? r.browser + (r.os ? ' · ' + r.os : '') : '');
-        cells.push(h('span', { class: 'flags' },
-          r.profile_blocked ? badge('While blocked', 'bad') : null,
-          lateBy(r) ? badge('Sent late', 'late') : null));
+        var cells;
+        if (mod) {
+          cells = [link('#/g/' + r.id, fmtTime(madeAt(r))), link('#/person/' + encodeURIComponent(r.group_key), nameOf(r.full_name)),
+            r.company || '', r.role || ''];
+        } else {
+          cells = [link('#/g/' + r.id, fmtTime(madeAt(r))),
+            link('#/p/' + r.profile_id, nameOf(useView ? r.full_name : r.profiles && r.profiles.full_name)),
+            r.company || '', r.role || ''];
+          if (useView) cells.push(r.ip || '', r.browser ? r.browser + (r.os ? ' · ' + r.os : '') : '');
+          cells.push(h('span', { class: 'flags' },
+            r.profile_blocked ? badge('While blocked', 'bad') : null,
+            lateBy(r) ? badge('Sent late', 'late') : null));
+        }
         return h('tr', null, cells.map(function (cell) { return h('td', null, cell); }));
       };
 
@@ -766,7 +905,7 @@
 
       var showTotal = function () {
         if (!list || list.total == null) { summary.textContent = ''; return; }
-        var filtered = f.q || genActive(f, useView).length;
+        var filtered = f.q || genActive(f, caps).length;
         summary.textContent = list.total + (list.total === 1 ? ' resume' : ' resumes') + (filtered ? ' match' + (list.total === 1 ? 'es' : '') : '');
       };
 
@@ -777,11 +916,13 @@
         l.busy = true;
         footer();
         var asc = f.sort === 'oldest', dir = asc ? 'asc' : 'desc', op = asc ? 'gt' : 'lt';
-        var q = (useView
-          ? 'generation_list?select=id,created_at,generated_at,company,role,profile_blocked,profile_id,full_name,ip,browser,os'
-          : 'generations?select=id,created_at,generated_at,company,role,profile_blocked,profile_id,profiles(full_name)')
+        var q = (mod
+          ? 'mod_generations?select=id,created_at,generated_at,company,role,profile_id,group_key,full_name'
+          : useView
+            ? 'generation_list?select=id,created_at,generated_at,company,role,profile_blocked,profile_id,full_name,ip,browser,os'
+            : 'generations?select=id,created_at,generated_at,company,role,profile_blocked,profile_id,profiles(full_name)')
           + '&order=created_at.' + dir + ',id.' + dir + '&limit=' + GEN_PAGE;
-        var filters = genQuery(f, useView);
+        var filters = genQuery(f, caps);
         if (filters) q += '&' + filters;
         if (l.last) {
           var at = quote(l.last.created_at);
@@ -802,9 +943,11 @@
           });
           if (!l.tbody) {
             if (!shown.length && l.done) {
-              fill(body, h('p', { class: 'empty', text: f.q || genActive(f, useView).length ? 'No resumes match.' : 'No resumes generated yet.' }));
+              fill(body, h('p', { class: 'empty', text: f.q || genActive(f, caps).length ? 'No resumes match.'
+                : mod ? 'No resumes from your people yet.' : 'No resumes generated yet.' }));
             } else {
-              var cols = useView ? ['Time', 'Name', 'Company', 'Role', 'IP address', 'Browser', ''] : ['Time', 'Name', 'Company', 'Role', ''];
+              var cols = mod ? ['Time', 'Name', 'Company', 'Role']
+                : useView ? ['Time', 'Name', 'Company', 'Role', 'IP address', 'Browser', ''] : ['Time', 'Name', 'Company', 'Role', ''];
               l.tbody = h('tbody');
               fill(body, h('div', { class: 'scroll' }, h('table', null,
                 h('thead', null, h('tr', null, cols.map(function (c) { return h('th', { text: c }); }))),
@@ -821,7 +964,7 @@
           if (l.seq !== listSeq) return;
           l.busy = false;
           // The database predates the view: switch to the plain table.
-          if (useView && first && (e.code === 'PGRST205' || e.code === '42P01' || e.status === 404)) {
+          if (!mod && useView && first && (e.code === 'PGRST205' || e.code === '42P01' || e.status === 404)) {
             genViewMissing = true;
             renderGenerations();
             return;
@@ -859,6 +1002,7 @@
       drawChips();
       fill(slot, h('section', null,
         h('div', { class: 'head' }, h('h1', { text: 'Generations' }), summary),
+        mod ? h('p', { class: 'muted', text: 'Resumes generated by the people assigned to you.' }) : null,
         h('div', { class: 'tools' }, search,
           segmented('Sort', GEN_SORT, function () { return f.sort; }, function (v) { f.sort = v; reset(); }),
           toggle, clearAll),
@@ -924,6 +1068,7 @@
         fill(slot, h('section', null,
           link('#/profiles', '← Profiles'),
           top,
+          moderatorsPanel(base.identity_key || 'id:' + base.id),
           h('h2', null, 'Profile details', base.data_updated_at ? h('span', { class: 'h2-note', text: 'saved ' + fmtTime(base.data_updated_at) }) : null),
           profileDetails(base),
           h('h2', { text: 'Name history' }),
@@ -1036,6 +1181,7 @@
         fill(slot, h('section', null,
           link('#/profiles', '← Profiles'),
           top,
+          moderatorsPanel(g.group_key),
           h('h2', { text: 'Profiles (' + members.length + ')' }),
           h('p', { class: 'muted', text: 'Each profile is one browser. Open one for its full details, name history and sessions.' }),
           listSlot,
@@ -1251,15 +1397,384 @@
     });
   }
 
+  /* ------------------------------------------------------ moderators --- */
+
+  /* A missing table or function means the database predates moderators. */
+  function setupError(e) {
+    if (e && (e.code === 'PGRST205' || e.code === 'PGRST202' || e.code === '42P01' || e.status === 404)) {
+      return new Error('This needs the latest database setup: re-run supabase/setup.sql in the Supabase SQL Editor.');
+    }
+    return e;
+  }
+
+  function saveFile(text, name) {
+    var a = h('a', { href: URL.createObjectURL(new Blob([text], { type: 'application/json' })), download: name });
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+  }
+
+  function copyButton(text) {
+    var btn = h('button', {
+      type: 'button', class: 'ghost', text: 'Copy JSON',
+      onclick: function () {
+        navigator.clipboard.writeText(text).then(function () { btn.textContent = 'Copied'; setTimeout(function () { btn.textContent = 'Copy JSON'; }, 1500); },
+          function () { toast('Copy failed - select the text below instead.', 'bad'); });
+      }
+    });
+    return btn;
+  }
+
+  function modLabel(m) { return (m.name || m.email) + (m.status === 'pending' ? ' (pending)' : ''); }
+
+  var MOD_STATUS = { pending: ['Pending', 'live'], approved: ['Approved', 'ok'], removed: ['Removed', 'bad'] };
+  function modStatus(s) { var b = MOD_STATUS[s] || [s, '']; return badge(b[0], b[1]); }
+
+  /* ---- moderator's own pages */
+
+  var peopleFilter = { q: '' };
+
+  function renderPeople() {
+    view('#/people', function (slot, guard) {
+      var body = h('div', null, loading());
+      var search = h('input', { type: 'search', value: peopleFilter.q, placeholder: 'Search name or email', 'aria-label': 'Search name or email' });
+      var t = null;
+      var load = function () {
+        var q = 'mod_people?select=group_key,full_name,email,first_seen,resumes,last_resume&order=last_resume.desc.nullslast,first_seen.desc&limit=1000';
+        if (peopleFilter.q) {
+          var v = quote('*' + peopleFilter.q + '*');
+          q += '&or=' + encodeURIComponent('(full_name.ilike.' + v + ',email.ilike.' + v + ')');
+        }
+        get(q).then(guard(function (rows) {
+          fill(body, table(['Name', 'Email', 'Resumes', 'Last resume', 'First seen'], rows.map(function (p) {
+            return [link('#/person/' + encodeURIComponent(p.group_key), nameOf(p.full_name)), p.email || '', String(p.resumes || 0),
+              p.last_resume ? when(p.last_resume) : '', fmtTime(p.first_seen)];
+          }), peopleFilter.q ? 'No one matches.' : 'No one is assigned to you yet. The admin chooses who you can see.'));
+        }), guard(function (e) { fill(body, errorBox(e)); }));
+      };
+      search.addEventListener('input', function () {
+        clearTimeout(t);
+        t = setTimeout(function () { peopleFilter.q = search.value.trim(); load(); }, 300);
+      });
+      fill(slot, h('section', null,
+        h('div', { class: 'head' }, h('h1', { text: 'My people' })),
+        h('p', { class: 'muted', text: 'The people the admin assigned to you: one row per full name and email, from any browser.' }),
+        h('div', { class: 'tools' }, search),
+        body));
+      load();
+    });
+  }
+
+  function renderPerson(key) {
+    view('#/people', function (slot, guard) {
+      var k = 'eq.' + encodeURIComponent(key);
+      Promise.all([
+        get('mod_people?group_key=' + k + '&select=group_key,full_name,email,first_seen,resumes,last_resume'),
+        get('mod_profiles?group_key=' + k + '&select=id,full_name,email,data,data_updated_at,first_seen&order=data_updated_at.desc.nullslast,first_seen.desc'),
+        get('mod_profile_names?group_key=' + k + '&select=full_name,seen_at&order=seen_at.asc'),
+        get('mod_generations?group_key=' + k + '&select=id,company,role,created_at,generated_at&order=created_at.desc&limit=1000')
+      ]).then(guard(function (r) {
+        var p = r[0][0];
+        if (!p) {
+          fill(slot, h('section', null, h('p', { class: 'empty', text: 'This person is not assigned to you, or no longer exists.' }), link('#/people', '← My people')));
+          return;
+        }
+        var profiles = r[1], latest = profiles[0], gens = r[3];
+        var seen = {};
+        var names = r[2].filter(function (n) { if (seen[n.full_name]) return false; seen[n.full_name] = 1; return true; });
+        var all = h('button', {
+          type: 'button', class: 'ghost', text: 'Download all resumes (JSON)',
+          onclick: function () {
+            all.disabled = true; all.textContent = 'Preparing…';
+            get('mod_generations?group_key=' + k + '&select=id,company,role,created_at,generated_at,resume&order=created_at.desc&limit=1000')
+              .then(function (rows) {
+                saveFile(JSON.stringify(rows.map(function (g) {
+                  return { company: g.company, role: g.role, generated: madeAt(g), resume: g.resume };
+                }), null, 2), 'resumes-' + safeFile(p.full_name, 'person') + '.json');
+              }, function (e) { toast('Could not download: ' + ((e && e.message) || e), 'bad'); })
+              .then(function () { all.disabled = false; all.textContent = 'Download all resumes (JSON)'; });
+          }
+        });
+        fill(slot, h('section', null,
+          link('#/people', '← My people'),
+          h('div', { class: 'head' }, h('h1', { text: nameOf(p.full_name) })),
+          h('dl', { class: 'facts' },
+            h('dt', { text: 'Email' }), h('dd', { text: p.email || '' }),
+            h('dt', { text: 'Resumes' }), h('dd', { text: String(p.resumes || 0) }),
+            h('dt', { text: 'First seen' }), h('dd', { text: fmtTime(p.first_seen) }),
+            p.last_resume ? [h('dt', { text: 'Last resume' }), h('dd', null, fmtTime(p.last_resume) + ' (', when(p.last_resume), ')')] : null),
+          h('h2', null, 'Profile details', latest && latest.data_updated_at
+            ? h('span', { class: 'h2-note', text: 'saved ' + fmtTime(latest.data_updated_at) + (profiles.length > 1 ? ' · the latest of ' + profiles.length + ' browsers' : '') }) : null),
+          latest ? profileDetails(latest) : h('p', { class: 'empty', text: 'No profile details stored yet.' }),
+          h('h2', { text: 'Name history' }),
+          table(['Full name', 'First used'], names.map(function (n) { return [n.full_name, fmtTime(n.seen_at)]; }), 'No name recorded.'),
+          h('h2', { text: 'Generated resumes (' + gens.length + ')' }),
+          table(['Time', 'Company', 'Role'], gens.map(function (g) {
+            return [link('#/g/' + g.id, fmtTime(madeAt(g))), g.company || '', g.role || ''];
+          }), 'No resumes generated yet.'),
+          gens.length ? h('div', { class: 'tools' }, all) : null));
+      }), guard(function (e) { fill(slot, errorBox(e)); }));
+    });
+  }
+
+  function renderModGeneration(id) {
+    view('#/generations', function (slot, guard) {
+      get('mod_generations?id=eq.' + encodeURIComponent(id) + '&select=id,group_key,full_name,company,role,created_at,generated_at,resume').then(guard(function (rows) {
+        var g = rows && rows[0];
+        if (!g) {
+          fill(slot, h('section', null, h('p', { class: 'empty', text: 'Resume not found, or its person is not assigned to you.' }), link('#/generations', '← Generations')));
+          return;
+        }
+        var name = nameOf(g.full_name);
+        var text = JSON.stringify(g.resume, null, 2);
+        fill(slot, h('section', null,
+          link('#/generations', '← Generations'),
+          h('div', { class: 'head' }, h('h1', { text: (g.company || 'Unknown company') + (g.role ? ' · ' + g.role : '') })),
+          h('dl', { class: 'facts' },
+            h('dt', { text: 'Person' }), h('dd', null, link('#/person/' + encodeURIComponent(g.group_key), name)),
+            h('dt', { text: 'Company' }), h('dd', { text: g.company || '' }),
+            h('dt', { text: 'Role' }), h('dd', { text: g.role || '' }),
+            h('dt', { text: 'Generated' }), h('dd', { text: fmtTime(madeAt(g)) })),
+          h('div', { class: 'tools' },
+            h('button', {
+              type: 'button', text: 'Download JSON',
+              onclick: function () { saveFile(text, 'resume-' + safeFile(name, 'profile') + '-' + safeFile(g.company, 'company') + '-' + String(madeAt(g)).slice(0, 10) + '.json'); }
+            }),
+            copyButton(text)),
+          h('pre', { class: 'json', text: text })));
+      }), guard(function (e) { fill(slot, errorBox(e)); }));
+    });
+  }
+
+  /* ---- admin: moderator accounts */
+
+  var pendingMod = {};   // moderator id -> status being saved
+
+  /* Approve, remove or restore in the background; `redraw` shows it at once. */
+  function setModerator(m, status, redraw) {
+    if (status === 'removed' && !confirm('Remove ' + modLabel(m) + '? They lose access at once. Their assigned people are kept in case you restore them.')) return;
+    pendingMod[m.user_id] = status;
+    redraw();
+    var label = m.name || m.email;
+    background(function () { return rpc('rt_set_moderator', { p_user_id: m.user_id, p_status: status }); },
+      (status === 'approved' ? 'Approved ' : status === 'removed' ? 'Removed ' : 'Updated ') + label,
+      'Could not update ' + label,
+      function () { delete pendingMod[m.user_id]; redraw(); },
+      function () { m.status = status; delete pendingMod[m.user_id]; redraw(); });
+  }
+
+  function modWithPending(m) {
+    if (!pendingMod[m.user_id]) return m;
+    var r = {}, k;
+    for (k in m) r[k] = m[k];
+    r.status = pendingMod[m.user_id];
+    return r;
+  }
+
+  function modActions(m, base, redraw) {
+    var saving = !!pendingMod[m.user_id];
+    var go = function (s) { return function () { setModerator(base, s, redraw); }; };
+    if (m.status === 'pending') {
+      return h('span', { class: 'flags' },
+        h('button', { type: 'button', text: 'Approve', disabled: saving, onclick: go('approved') }),
+        h('button', { type: 'button', class: 'ghost', text: 'Remove', disabled: saving, onclick: go('removed') }));
+    }
+    if (m.status === 'approved') return h('button', { type: 'button', class: 'ghost', text: 'Remove', disabled: saving, onclick: go('removed') });
+    return h('button', { type: 'button', class: 'ghost', text: 'Restore', disabled: saving, onclick: go('approved') });
+  }
+
+  function renderModerators() {
+    view('#/moderators', function (slot, guard) {
+      var body = h('div', null, loading());
+      fill(slot, h('section', null,
+        h('div', { class: 'head' }, h('h1', { text: 'Moderators' })),
+        h('p', { class: 'muted', text: 'Moderators create their own account with "Create one" on this console\'s sign-in page - send them this page\'s address. '
+          + 'New accounts wait here until you approve them. A moderator sees only the people you assign to them (their Profile page fields, name history and resumes, '
+          + 'with JSON download) and never IP addresses, browsers or block status. They cannot block, delete or change anything.' }),
+        body));
+      get('moderators?select=user_id,email,name,status,created_at,last_seen,assignments(count)&order=created_at.desc').then(guard(function (rows) {
+        var order = { pending: 0, approved: 1, removed: 2 };
+        var draw = function () {
+          var shown = rows.map(function (m) { return { base: m, m: modWithPending(m) }; });
+          shown.sort(function (a, b) { return (order[a.m.status] - order[b.m.status]) || String(b.m.created_at).localeCompare(String(a.m.created_at)); });
+          fill(body, table(['Name', 'Email', 'Status', 'People', 'Signed up', 'Last signed in', ''], shown.map(function (x) {
+            var m = x.m, n = m.assignments && m.assignments[0] ? m.assignments[0].count : 0;
+            return [link('#/m/' + m.user_id, m.name || '(no name)'), m.email, modStatus(m.status), String(n), fmtTime(m.created_at), when(m.last_seen), modActions(m, x.base, draw)];
+          }), 'No moderator accounts yet.'));
+        };
+        draw();
+      }), guard(function (e) { fill(body, errorBox(setupError(e))); }));
+    });
+  }
+
+  function renderModerator(uid) {
+    view('#/moderators', function (slot, guard) {
+      var eq = 'eq.' + encodeURIComponent(uid);
+      Promise.all([
+        get('moderators?user_id=' + eq + '&select=*'),
+        get('assignments?moderator_id=' + eq + '&select=group_key,assigned_at&order=assigned_at.desc')
+      ]).then(function (r) {
+        var keys = r[1].map(function (a) { return a.group_key; });
+        if (!keys.length) return r.concat([[]]);
+        return get('profile_groups?group_key=in.' + encodeURIComponent('(' + keys.map(quote).join(',') + ')') + '&select=group_key,full_name,email,ids,profiles,resumes')
+          .then(function (g) { return r.concat([g]); });
+      }).then(guard(function (r) {
+        var base = r[0] && r[0][0];
+        if (!base) { notFound(slot, 'Moderator', '#/moderators', '← Moderators'); return; }
+        var groups = {};
+        r[2].forEach(function (g) { groups[g.group_key] = g; });
+        var assigned = r[1].map(function (a) { return { key: a.group_key, at: a.assigned_at, g: groups[a.group_key] || null }; });
+        var top = h('div'), listSlot = h('div'), found = h('div');
+        var label = base.name || base.email;
+
+        var drawTop = function () {
+          var m = modWithPending(base);
+          top.textContent = '';
+          append(top, [
+            h('div', { class: 'head' }, h('h1', { text: base.name || '(no name)' }), modStatus(m.status)),
+            h('dl', { class: 'facts' },
+              h('dt', { text: 'Email' }), h('dd', { text: m.email }),
+              h('dt', { text: 'Signed up' }), h('dd', { text: fmtTime(m.created_at) }),
+              h('dt', { text: 'Last signed in' }), h('dd', null, fmtTime(m.last_seen) + ' (', when(m.last_seen), ')'),
+              m.decided_at ? [h('dt', { text: 'Status changed' }), h('dd', { text: fmtTime(m.decided_at) })] : null),
+            h('div', { class: 'panel' },
+              h('p', { text: m.status === 'pending' ? 'This account is waiting for approval and sees nothing yet.'
+                : m.status === 'approved' ? 'This moderator can see the people below.'
+                : 'This account is removed and sees nothing. Restoring it gives back the people below.' }),
+              h('div', { class: 'tools' }, modActions(m, base, drawTop)))
+          ]);
+        };
+
+        var isAssigned = function (key) { return assigned.some(function (a) { return a.key === key; }); };
+        var assign = function (g, flag) {
+          var before = assigned.slice();
+          if (flag) assigned.unshift({ key: g.group_key, at: new Date().toISOString(), g: g });
+          else assigned = assigned.filter(function (a) { return a.key !== g.group_key; });
+          drawList(); drawFound();
+          var who = nameOf(g.full_name);
+          background(function () { return rpc('rt_assign', { p_moderator_id: uid, p_group_key: g.group_key, p_assigned: flag }); },
+            flag ? who + ' assigned to ' + label : who + ' unassigned from ' + label,
+            flag ? 'Could not assign ' + who : 'Could not unassign ' + who,
+            function () { assigned = before; drawList(); drawFound(); });
+        };
+
+        var drawList = function () {
+          fill(listSlot, table(['Name', 'Email', 'Resumes', 'Assigned', ''], assigned.map(function (a) {
+            var g = a.g || { group_key: a.key, full_name: null, ids: [], profiles: 0 };
+            return [a.g ? link(groupLink(g), nameOf(g.full_name)) : h('span', { class: 'muted', text: '(no profiles left)' }),
+              g.email || '', String(g.resumes || 0), fmtTime(a.at),
+              h('button', { type: 'button', class: 'ghost', text: 'Unassign', onclick: function () { assign(g, false); } })];
+          }), 'No one assigned yet. Find people below.'));
+        };
+
+        var results = [];
+        var drawFound = function () {
+          fill(found, results.length ? table(['Name', 'Email', 'Profiles', 'Resumes', ''], results.map(function (g) {
+            return [link(groupLink(g), nameOf(g.full_name)), g.email || '', String(g.profiles), String(g.resumes || 0),
+              isAssigned(g.group_key) ? h('span', { class: 'muted', text: 'Assigned' })
+                : h('button', { type: 'button', text: 'Assign', onclick: function () { assign(g, true); } })];
+          })) : h('p', { class: 'empty', text: search.value.trim() ? 'No one matches.' : 'Type a name or email to find people.' }));
+        };
+        var search = h('input', { type: 'search', placeholder: 'Find a person by name or email', 'aria-label': 'Find a person by name or email' });
+        var t = null, seq = 0;
+        search.addEventListener('input', function () {
+          clearTimeout(t);
+          t = setTimeout(function () {
+            var s = search.value.trim(), mine = ++seq;
+            if (!s) { results = []; drawFound(); return; }
+            var v = quote('*' + s + '*');
+            get('profile_groups?select=group_key,full_name,email,ids,profiles,resumes&order=last_seen.desc&limit=20&or=' + encodeURIComponent('(full_name.ilike.' + v + ',email.ilike.' + v + ')'))
+              .then(guard(function (rows) { if (mine === seq) { results = rows; drawFound(); } }), guard(function (e) { if (mine === seq) fill(found, errorBox(e)); }));
+          }, 300);
+        });
+
+        drawTop(); drawList(); drawFound();
+        fill(slot, h('section', null,
+          link('#/moderators', '← Moderators'),
+          top,
+          h('h2', { text: 'Assigned people' }),
+          h('p', { class: 'muted', text: 'Each person is one full name and email: every browser they use, now or later, is included.' }),
+          listSlot,
+          h('h2', { text: 'Assign a person' }),
+          h('div', { class: 'tools' }, search),
+          found));
+      }), guard(function (e) { fill(slot, errorBox(setupError(e))); }));
+    });
+  }
+
+  /* On a profile or person page: which moderators can see this person, with
+     controls to change it. key is the person's group key. */
+  function moderatorsPanel(key) {
+    var box = h('div', { class: 'panel' }, h('h3', { text: 'Moderators' }), loading());
+    Promise.all([
+      get('assignments?group_key=eq.' + encodeURIComponent(key) + '&select=moderator_id'),
+      get('moderators?status=neq.removed&select=user_id,name,email,status&order=created_at.asc')
+    ]).then(function (r) {
+      var assigned = {};
+      r[0].forEach(function (a) { assigned[a.moderator_id] = true; });
+      var mods = r[1];
+      var draw = function () {
+        var on = mods.filter(function (m) { return assigned[m.user_id]; });
+        var off = mods.filter(function (m) { return !assigned[m.user_id]; });
+        var pick = h('select', { 'aria-label': 'Moderator to assign' },
+          h('option', { value: '', text: 'Choose a moderator…' }),
+          off.map(function (m) { return h('option', { value: m.user_id, text: modLabel(m) }); }));
+        box.textContent = '';
+        append(box, [
+          h('h3', { text: 'Moderators' }),
+          on.length ? h('div', { class: 'chips' }, on.map(function (m) {
+            return h('button', { type: 'button', class: 'chip', title: 'Unassign', 'aria-label': 'Unassign ' + modLabel(m), onclick: function () { change(m, false); } },
+              modLabel(m), h('span', { 'aria-hidden': 'true', text: ' ×' }));
+          })) : h('p', { class: 'muted', text: 'No moderator can see this person.' }),
+          !mods.length ? h('p', { class: 'muted', text: 'No moderators yet: they sign up on the console\'s sign-in page, then you approve them under Moderators.' })
+            : off.length ? h('div', { class: 'tools' }, pick, h('button', {
+              type: 'button', class: 'ghost', text: 'Assign',
+              onclick: function () {
+                var m = mods.filter(function (x) { return x.user_id === pick.value; })[0];
+                if (m) change(m, true);
+              }
+            })) : null
+        ]);
+      };
+      var change = function (m, flag) {
+        if (flag) assigned[m.user_id] = true; else delete assigned[m.user_id];
+        draw();
+        background(function () { return rpc('rt_assign', { p_moderator_id: m.user_id, p_group_key: key, p_assigned: flag }); },
+          flag ? 'Assigned to ' + modLabel(m) : 'Unassigned from ' + modLabel(m),
+          flag ? 'Could not assign' : 'Could not unassign',
+          function () { if (flag) delete assigned[m.user_id]; else assigned[m.user_id] = true; draw(); });
+      };
+      draw();
+    }, function (e) {
+      box.textContent = '';
+      append(box, [h('h3', { text: 'Moderators' }), errorBox(setupError(e))]);
+    });
+    return box;
+  }
+
   /* ----------------------------------------------------------- route --- */
 
   var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+  function decodeKey(s) {
+    try { return decodeURIComponent(s); } catch (e) { return null; }   // malformed address
+  }
+
   function route() {
-    if (!session) { renderLogin(); return; }
+    if (!session || !role) { renderLogin(); return; }
+    if (role === 'pending') { renderPending(); return; }
     var hash = location.hash || '';
     var m;
-    if ((m = hash.match(/^#\/p\/(.+)$/)) && UUID.test(m[1])) renderProfile(m[1]);
+    if (role === 'moderator') {
+      if ((m = hash.match(/^#\/person\/(.+)$/)) && decodeKey(m[1])) renderPerson(decodeKey(m[1]));
+      else if ((m = hash.match(/^#\/g\/(\d+)$/))) renderModGeneration(m[1]);
+      else if (hash === '#/generations') renderGenerations();
+      else if (hash === '#/people') renderPeople();
+      else location.hash = '#/people';
+      return;
+    }
+    if ((m = hash.match(/^#\/m\/(.+)$/)) && UUID.test(m[1])) renderModerator(m[1]);
+    else if (hash === '#/moderators') renderModerators();
+    else if ((m = hash.match(/^#\/p\/(.+)$/)) && UUID.test(m[1])) renderProfile(m[1]);
     else if ((m = hash.match(/^#\/g\/(\d+)$/))) renderGeneration(m[1]);
     else if ((m = hash.match(/^#\/group\/(.+)$/))) {
       var key = null;
@@ -1277,10 +1792,8 @@
   loadApi().then(function () {
     try { session = JSON.parse(sessionStorage.getItem(SESSION_KEY) || 'null'); } catch (e) { session = null; }
     if (!session) { renderLogin(); return; }
-    // A stored session is re-checked, so a revoked admin is turned away.
-    fresh().then(function () { return rpc('rt_is_admin'); }).then(function (ok) {
-      if (ok !== true) signOut('This account has no access.'); else route();
-    }, function () { signOut(); });
+    // A stored session is re-checked, so a removed account is turned away.
+    fresh().then(whoami).then(enter, function () { signOut(); });
   }, function (e) {
     mount(h('div', { class: 'center' }, errorBox(e)));
   });

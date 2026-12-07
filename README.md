@@ -87,6 +87,15 @@ IP addresses and resumes (with JSON download), and per-profile block / unblock.
 Only the one admin account configured inside Supabase can sign in to it; the
 unlisted address is not what protects it.
 
+Moderators create their own account with "Create one" on the console's sign-in
+page. A new account sees nothing until the admin approves it under
+**Moderators**, and then only the people (full name + email) the admin assigns
+to it: their Profile page fields, name history and resumes, with JSON download.
+No IP addresses, browsers or block status, and no block, delete or other
+changes. The database enforces this (moderators read only the `mod_*` views).
+For sign-ups to work, in Supabase under Authentication > Sign In / Providers >
+Email, turn **Allow new users to sign up** on and **Confirm email** off.
+
 The database itself is created by `supabase/setup.sql`, pasted into the
 Supabase SQL Editor. Re-running it is safe and is how changes to it are applied. That file names the admin account, so it is kept out of
 git (see `.gitignore`).
