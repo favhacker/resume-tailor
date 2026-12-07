@@ -406,7 +406,7 @@
           .then(function (r) { pass.value = ''; enter(r); })
           .catch(function (e2) {
             err.textContent = e2.message === 'Invalid login credentials' ? 'Wrong email or password.'
-              : e2.message === 'Email not confirmed' ? 'Confirm your email first: open the link Supabase sent you.' : e2.message;
+              : e2.message === 'Email not confirmed' ? 'Your account is waiting for the admin\'s approval. Sign in again once you have been approved.' : e2.message;
             err.hidden = false; btn.disabled = false; btn.textContent = 'Sign in';
           });
       }
@@ -443,7 +443,7 @@
         btn.disabled = true; btn.textContent = 'Creating…'; err.hidden = true;
         signUp(n, em, pass.value).then(function (s) {
           pass.value = pass2.value = '';
-          if (!s) { renderLogin(null, 'Account created. Open the confirmation link sent to ' + em + ', then sign in.'); return; }
+          if (!s) { renderLogin(null, 'Account created. It is waiting for the admin\'s approval; once approved, sign in here with ' + em + ' and your password.'); return; }
           saveSession(s);
           return whoami().then(enter);
         }).catch(function (e2) { fail(e2.message); });
@@ -1547,20 +1547,46 @@
 
   /* ---- admin: moderator accounts */
 
-  var pendingMod = {};   // moderator id -> status being saved
+  var pendingMod = {};          // moderator id -> status being saved
+  var pendingModDelete = {};    // moderator ids being deleted
 
-  /* Approve, remove or restore in the background; `redraw` shows it at once. */
+  /* Approve, remove or restore in the background; `redraw` shows it at once.
+     Approving also confirms the account's email on the server. */
   function setModerator(m, status, redraw) {
     if (status === 'removed' && !confirm('Remove ' + modLabel(m) + '? They lose access at once. Their assigned people are kept in case you restore them.')) return;
     pendingMod[m.user_id] = status;
     redraw();
     var label = m.name || m.email;
-    background(function () { return rpc('rt_set_moderator', { p_user_id: m.user_id, p_status: status }); },
+    var result = null;
+    background(function () { return rpc('rt_set_moderator', { p_user_id: m.user_id, p_status: status }).then(function (r) { result = r; }); },
       (status === 'approved' ? 'Approved ' : status === 'removed' ? 'Removed ' : 'Updated ') + label,
       'Could not update ' + label,
       function () { delete pendingMod[m.user_id]; redraw(); },
-      function () { m.status = status; delete pendingMod[m.user_id]; redraw(); });
+      function () {
+        m.status = status;
+        if (result && typeof result.email_confirmed === 'boolean') m.email_confirmed = result.email_confirmed;
+        delete pendingMod[m.user_id];
+        redraw();
+        if (status === 'approved' && result && result.email_confirmed === false) {
+          toast(label + ' is approved, but Supabase did not let the console confirm their email. Confirm it in Supabase under Authentication > Users so they can sign in.', 'bad');
+        }
+      });
   }
+
+  /* Deletes the account for good, in the background. `after` runs at once
+     (redraw or leave the page); `undo` puts it back if the server refuses. */
+  function deleteModerator(m, after, undo) {
+    var label = m.name || m.email;
+    if (!confirm('Delete the account of ' + modLabel(m) + ' (' + m.email + ')? They can no longer sign in, and their assigned people are cleared. This cannot be undone.')) return;
+    pendingModDelete[m.user_id] = true;
+    after();
+    background(function () { return rpc('rt_delete_moderator', { p_user_id: m.user_id }); },
+      'Deleted the account of ' + label, 'Could not delete ' + label,
+      function () { delete pendingModDelete[m.user_id]; if (undo) undo(); },
+      function () { delete pendingModDelete[m.user_id]; });
+  }
+
+  function unconfirmed(m) { return m.email_confirmed === false && m.status !== 'approved'; }
 
   function modWithPending(m) {
     if (!pendingMod[m.user_id]) return m;
@@ -1570,16 +1596,19 @@
     return r;
   }
 
-  function modActions(m, base, redraw) {
+  /* Pending: Approve / Delete. Approved: Remove (keeps the account, can be
+     restored). Removed: Restore / Delete. onDelete(base) deletes. */
+  function modActions(m, base, redraw, onDelete) {
     var saving = !!pendingMod[m.user_id];
     var go = function (s) { return function () { setModerator(base, s, redraw); }; };
+    var del = h('button', { type: 'button', class: 'ghost danger-text', text: 'Delete', disabled: saving, onclick: function () { onDelete(base); } });
     if (m.status === 'pending') {
       return h('span', { class: 'flags' },
-        h('button', { type: 'button', text: 'Approve', disabled: saving, onclick: go('approved') }),
-        h('button', { type: 'button', class: 'ghost', text: 'Remove', disabled: saving, onclick: go('removed') }));
+        h('button', { type: 'button', text: 'Approve', disabled: saving, onclick: go('approved') }), del);
     }
     if (m.status === 'approved') return h('button', { type: 'button', class: 'ghost', text: 'Remove', disabled: saving, onclick: go('removed') });
-    return h('button', { type: 'button', class: 'ghost', text: 'Restore', disabled: saving, onclick: go('approved') });
+    return h('span', { class: 'flags' },
+      h('button', { type: 'button', class: 'ghost', text: 'Restore', disabled: saving, onclick: go('approved') }), del);
   }
 
   function renderModerators() {
@@ -1591,14 +1620,19 @@
           + 'New accounts wait here until you approve them. A moderator sees only the people you assign to them (their Profile page fields, name history and resumes, '
           + 'with JSON download) and never IP addresses, browsers or block status. They cannot block, delete or change anything.' }),
         body));
-      get('moderators?select=user_id,email,name,status,created_at,last_seen,assignments(count)&order=created_at.desc').then(guard(function (rows) {
+      get('moderators?select=*,assignments(count)&order=created_at.desc').then(guard(function (rows) {
         var order = { pending: 0, approved: 1, removed: 2 };
         var draw = function () {
-          var shown = rows.map(function (m) { return { base: m, m: modWithPending(m) }; });
+          var shown = rows.filter(function (m) { return !pendingModDelete[m.user_id]; })
+            .map(function (m) { return { base: m, m: modWithPending(m) }; });
           shown.sort(function (a, b) { return (order[a.m.status] - order[b.m.status]) || String(b.m.created_at).localeCompare(String(a.m.created_at)); });
           fill(body, table(['Name', 'Email', 'Status', 'People', 'Signed up', 'Last signed in', ''], shown.map(function (x) {
             var m = x.m, n = m.assignments && m.assignments[0] ? m.assignments[0].count : 0;
-            return [link('#/m/' + m.user_id, m.name || '(no name)'), m.email, modStatus(m.status), String(n), fmtTime(m.created_at), when(m.last_seen), modActions(m, x.base, draw)];
+            return [link('#/m/' + m.user_id, m.name || '(no name)'),
+              h('span', null, m.email, unconfirmed(m) ? h('span', { class: 'badge late inline', title: 'Cannot sign in until approved', text: 'Email not confirmed' }) : null),
+              modStatus(m.status), String(n), fmtTime(m.created_at),
+              m.last_seen ? when(m.last_seen) : h('span', { class: 'muted', text: 'Never' }),
+              modActions(m, x.base, draw, function (b) { deleteModerator(b, draw, draw); })];
           }), 'No moderator accounts yet.'));
         };
         draw();
@@ -1619,7 +1653,9 @@
           .then(function (g) { return r.concat([g]); });
       }).then(guard(function (r) {
         var base = r[0] && r[0][0];
-        if (!base) { notFound(slot, 'Moderator', '#/moderators', '← Moderators'); return; }
+        if (!base || pendingModDelete[uid]) { notFound(slot, 'Moderator', '#/moderators', '← Moderators'); return; }
+        var leave = function () { location.hash = '#/moderators'; };
+        var onDelete = function (b) { deleteModerator(b, leave, function () { if (location.hash === '#/moderators') route(); }); };
         var groups = {};
         r[2].forEach(function (g) { groups[g.group_key] = g; });
         var assigned = r[1].map(function (a) { return { key: a.group_key, at: a.assigned_at, g: groups[a.group_key] || null }; });
@@ -1632,15 +1668,17 @@
           append(top, [
             h('div', { class: 'head' }, h('h1', { text: base.name || '(no name)' }), modStatus(m.status)),
             h('dl', { class: 'facts' },
-              h('dt', { text: 'Email' }), h('dd', { text: m.email }),
+              h('dt', { text: 'Email' }), h('dd', null, m.email,
+                unconfirmed(m) ? h('span', { class: 'badge late inline', text: 'Email not confirmed' }) : null),
               h('dt', { text: 'Signed up' }), h('dd', { text: fmtTime(m.created_at) }),
-              h('dt', { text: 'Last signed in' }), h('dd', null, fmtTime(m.last_seen) + ' (', when(m.last_seen), ')'),
+              h('dt', { text: 'Last signed in' }), m.last_seen ? h('dd', null, fmtTime(m.last_seen) + ' (', when(m.last_seen), ')') : h('dd', { text: 'Never' }),
               m.decided_at ? [h('dt', { text: 'Status changed' }), h('dd', { text: fmtTime(m.decided_at) })] : null),
             h('div', { class: 'panel' },
-              h('p', { text: m.status === 'pending' ? 'This account is waiting for approval and sees nothing yet.'
+              h('p', { text: m.status === 'pending'
+                ? 'This account is waiting for approval and sees nothing yet.' + (unconfirmed(m) ? ' Its email is not confirmed, so it cannot sign in either; approving confirms it.' : '')
                 : m.status === 'approved' ? 'This moderator can see the people below.'
                 : 'This account is removed and sees nothing. Restoring it gives back the people below.' }),
-              h('div', { class: 'tools' }, modActions(m, base, drawTop)))
+              h('div', { class: 'tools' }, modActions(m, base, drawTop, onDelete)))
           ]);
         };
 
