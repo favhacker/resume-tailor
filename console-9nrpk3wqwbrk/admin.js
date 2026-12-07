@@ -504,35 +504,128 @@
   /* ----------------------------------------------------- generations --- */
 
   var genFilter = { q: '' };
+  var GEN_PAGE = 50;
 
+  /* Newest first, loaded GEN_PAGE at a time as the list is scrolled.
+     Pages continue from the last row shown (created_at, then id), not from a
+     row count, so resumes arriving or deleted meanwhile never shift the list
+     into duplicates or gaps. */
   function renderGenerations() {
     view('#/generations', function (slot, guard) {
       var body = h('div', null, loading());
       var search = h('input', { type: 'search', placeholder: 'Search company or role', value: genFilter.q, 'aria-label': 'Search company or role' });
       var t = null;
-      var load = function () {
-        var q = 'generations?select=id,created_at,generated_at,company,role,profile_blocked,profile_id,profiles(full_name)&order=created_at.desc&limit=200';
+      var list = null;   // { tbody, seen, count, last, done, busy, seq }
+      var listSeq = 0;
+      var more = h('div', { class: 'more' });
+      var observer = null;
+
+      var row = function (r) {
+        return h('tr', null, [link('#/g/' + r.id, fmtTime(madeAt(r))), link('#/p/' + r.profile_id, nameOf(r.profiles && r.profiles.full_name)),
+          r.company || '', r.role || '', r.profile_blocked ? badge('While blocked', 'bad') : ''].map(function (cell) { return h('td', null, cell); }));
+      };
+
+      var footer = function () {
+        more.textContent = '';
+        if (!list) return;
+        if (list.error) {
+          append(more, [h('span', { class: 'error', role: 'alert', text: list.error }),
+            h('button', { type: 'button', class: 'ghost', text: 'Try again', onclick: function () { list.error = null; page(); } })]);
+        } else if (list.busy && list.count) {
+          append(more, [h('span', { class: 'muted', text: 'Loading more…' })]);
+        } else if (list.done) {
+          if (list.count) append(more, [h('span', { class: 'muted', text: list.count === 1 ? '1 resume shown. That is all.' : 'All ' + list.count + ' resumes shown.' })]);
+        } else if (list.count) {
+          append(more, [h('span', { class: 'muted', text: list.count + ' shown' }),
+            h('button', { type: 'button', class: 'ghost', text: 'Load more', onclick: function () { page(); } })]);
+        }
+      };
+
+      /* Loads the page after the last row shown. */
+      var page = function () {
+        var l = list;
+        if (!l || l.busy || l.done || l.error) return;
+        l.busy = true;
+        footer();
+        var q = 'generations?select=id,created_at,generated_at,company,role,profile_blocked,profile_id,profiles(full_name)'
+          + '&order=created_at.desc,id.desc&limit=' + GEN_PAGE;
         if (genFilter.q) {
           var v = quote('*' + genFilter.q + '*');
           q += '&or=' + encodeURIComponent('(company.ilike.' + v + ',role.ilike.' + v + ')');
         }
+        if (l.last) {
+          var at = quote(l.last.created_at);
+          q += '&and=' + encodeURIComponent('(or(created_at.lt.' + at + ',and(created_at.eq.' + at + ',id.lt.' + l.last.id + ')))');
+        }
         get(q).then(guard(function (rows) {
-          rows = visible(rows, 'profile_id', 'id');
-          fill(body, table(['Time', 'Name', 'Company', 'Role', ''], rows.map(function (r) {
-            return [link('#/g/' + r.id, fmtTime(madeAt(r))), link('#/p/' + r.profile_id, nameOf(r.profiles && r.profiles.full_name)),
-              r.company || '', r.role || '', r.profile_blocked ? badge('While blocked', 'bad') : ''];
-          }), genFilter.q ? 'No resumes match.' : 'No resumes generated yet.'));
-        }), guard(function (e) { fill(body, errorBox(e)); }));
+          if (l.seq !== listSeq) return;   // the search changed meanwhile
+          l.busy = false;
+          rows = rows || [];
+          if (rows.length) l.last = rows[rows.length - 1];
+          if (rows.length < GEN_PAGE) l.done = true;
+          var shown = visible(rows, 'profile_id', 'id').filter(function (r) {
+            if (l.seen[r.id]) return false;
+            l.seen[r.id] = true;
+            return true;
+          });
+          if (!l.tbody) {
+            if (!shown.length && l.done) {
+              fill(body, h('p', { class: 'empty', text: genFilter.q ? 'No resumes match.' : 'No resumes generated yet.' }));
+            } else {
+              l.tbody = h('tbody');
+              fill(body, h('div', { class: 'scroll' }, h('table', null,
+                h('thead', null, h('tr', null, ['Time', 'Name', 'Company', 'Role', ''].map(function (c) { return h('th', { text: c }); }))),
+                l.tbody)));
+            }
+          }
+          if (l.tbody) append(l.tbody, shown.map(row));
+          l.count += shown.length;
+          footer();
+          watch();
+          // Every row of this page was hidden (being deleted): keep going.
+          if (!l.tbody && !l.done) page();
+        }), guard(function (e) {
+          if (l.seq !== listSeq) return;
+          l.busy = false;
+          if (!l.tbody) { fill(body, errorBox(e)); l.done = true; return; }
+          l.error = 'Could not load more: ' + ((e && e.message) || e);
+          footer();
+        }));
       };
+
+      /* (Re)starts watching the end of the list. Observing again makes the
+         browser report at once, so a page that still leaves the end in view
+         (tall screen, short rows) loads the next one without a scroll. */
+      var watch = function () {
+        if (!observer || !list || list.done) return;
+        observer.unobserve(more);
+        observer.observe(more);
+      };
+
+      if (typeof IntersectionObserver === 'function') {
+        observer = new IntersectionObserver(function (entries) {
+          if (!more.isConnected) { observer.disconnect(); return; }
+          if (entries.some(function (e) { return e.isIntersecting; })) page();
+        }, { rootMargin: '0px 0px 600px 0px' });
+      }
+
+      var reset = function () {
+        list = { tbody: null, seen: {}, count: 0, last: null, done: false, busy: false, error: null, seq: ++listSeq };
+        fill(body, loading());
+        more.textContent = '';
+        page();
+      };
+
       search.addEventListener('input', function () {
         clearTimeout(t);
-        t = setTimeout(function () { genFilter.q = search.value.trim(); load(); }, 300);
+        t = setTimeout(function () { genFilter.q = search.value.trim(); reset(); }, 300);
       });
       fill(slot, h('section', null,
         h('div', { class: 'head' }, h('h1', { text: 'Generations' })),
         h('div', { class: 'tools' }, search),
-        body));
-      load();
+        body,
+        more));
+      reset();
     });
   }
 

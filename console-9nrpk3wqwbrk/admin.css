@@ -129,6 +129,9 @@ td:first-child { min-width: 7.5rem; }
 .badge.bad { background: var(--bad-bg); color: var(--bad); }
 .badge.live { background: var(--live-bg); color: var(--live); margin-left: .4rem; }
 .empty { color: var(--muted); padding: 1rem 0; }
+/* end of an endlessly scrolled list */
+.more { display: flex; align-items: center; justify-content: center; gap: .75rem; flex-wrap: wrap; min-height: 3rem; padding: .75rem 0; }
+.more .error { margin: 0; }
 .error { color: var(--bad); background: var(--bad-bg); padding: .6rem .8rem; border-radius: var(--radius); margin: .5rem 0; }
 .error[hidden] { display: none; }
 .panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: .9rem 1rem; margin-top: 1rem; }
