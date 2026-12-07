@@ -378,36 +378,124 @@
 
   /* -------------------------------------------------------- profiles --- */
 
-  var profileFilter = { q: '', blocked: false };
+  /* mode:   'grouped' (one row per full name + email) | 'individual' (one row
+             per profile, i.e. per browser).
+     status: 'all' | 'allowed' | 'blocked'.
+     All is sorted allowed first, then blocked; each group newest-created first.
+     Allowed and Blocked are newest-created first. Kept while moving between
+     pages. */
+  var profileFilter = { q: '', status: 'all', mode: 'grouped' };
+  var STATUS_FILTERS = [['all', 'All'], ['allowed', 'Allowed'], ['blocked', 'Blocked']];
+  var MODES = [['grouped', 'Grouped'], ['individual', 'Individual']];
+
+  function byStatusThenCreated(a, b) {
+    if (!!a.blocked !== !!b.blocked) return a.blocked ? 1 : -1;
+    return String(b.first_seen).localeCompare(String(a.first_seen));
+  }
+  function byCreated(a, b) { return String(b.first_seen).localeCompare(String(a.first_seen)); }
+
+  /* A group row as it will be once pending changes land: deleted profiles
+     dropped, a block being saved applied to the whole group. */
+  function groupWithPending(g) {
+    var ids = (g.ids || []).filter(function (id) { return !pendingDelete.p[id]; });
+    if (!ids.length) return null;
+    var r = {}, k;
+    for (k in g) r[k] = g[k];
+    r.ids = ids;
+    r.profiles = ids.length;
+    for (var i = 0; i < ids.length; i++) {
+      var o = pendingBlock[ids[i]];
+      if (o) { r.blocked = o.blocked; r.all_blocked = o.blocked; break; }
+    }
+    return r;
+  }
+
+  function groupStatus(g) {
+    if (g.blocked && !g.all_blocked) return badge('Partly blocked', 'bad');
+    return status(g.blocked);
+  }
+
+  function groupLink(g) {
+    return g.profiles > 1 ? '#/group/' + encodeURIComponent(g.group_key) : '#/p/' + g.ids[0];
+  }
+
+  function segmented(label, options, current, onPick) {
+    var buttons = options.map(function (o) {
+      return h('button', {
+        type: 'button', class: 'seg-btn', text: o[1], 'aria-pressed': String(current() === o[0]),
+        onclick: function () {
+          onPick(o[0]);
+          buttons.forEach(function (b, i) { b.setAttribute('aria-pressed', String(options[i][0] === o[0])); });
+        }
+      });
+    });
+    return h('div', { class: 'seg', role: 'group', 'aria-label': label }, buttons);
+  }
 
   function renderProfiles() {
     view('#/profiles', function (slot, guard) {
       var body = h('div', null, loading());
-      var search = h('input', { type: 'search', placeholder: 'Search full name', value: profileFilter.q, 'aria-label': 'Search full name' });
-      var onlyBlocked = h('input', { type: 'checkbox', id: 'only-blocked', checked: profileFilter.blocked });
+      var search = h('input', { type: 'search', value: profileFilter.q });
+      var hint = h('p', { class: 'muted' });
+      var setLabels = function () {
+        var grouped = profileFilter.mode === 'grouped';
+        var ph = grouped ? 'Search name or email' : 'Search full name';
+        search.setAttribute('placeholder', ph);
+        search.setAttribute('aria-label', ph);
+        hint.textContent = grouped
+          ? 'One row per person: profiles with the same full name and email, from any browser or IP address. Profiles without an email are listed on their own.'
+          : 'One row per profile (each browser has its own).';
+      };
       var t = null;
       var load = function () {
-        var q = 'profiles?select=id,full_name,email:data->>email,first_seen,last_seen,blocked,generations(count)&order=last_seen.desc&limit=200';
-        if (profileFilter.q) q += '&full_name=ilike.' + encodeURIComponent('*' + profileFilter.q + '*');
-        if (profileFilter.blocked) q += '&blocked=is.true';
+        var st = profileFilter.status, grouped = profileFilter.mode === 'grouped';
+        var order = st === 'all' ? '&order=blocked.asc,first_seen.desc' : '&order=first_seen.desc';
+        var q;
+        if (grouped) {
+          q = 'profile_groups?select=group_key,full_name,email,ids,profiles,blocked,all_blocked,first_seen,last_seen,ips,resumes&limit=200' + order;
+          if (profileFilter.q) {
+            var v = quote('*' + profileFilter.q + '*');
+            q += '&or=' + encodeURIComponent('(full_name.ilike.' + v + ',email.ilike.' + v + ')');
+          }
+        } else {
+          q = 'profiles?select=id,full_name,email:data->>email,first_seen,last_seen,blocked,generations(count)&limit=200' + order;
+          if (profileFilter.q) q += '&full_name=ilike.' + encodeURIComponent('*' + profileFilter.q + '*');
+        }
+        if (st === 'blocked') q += '&blocked=is.true';
+        if (st === 'allowed') q += '&blocked=is.false';
+        var empty = profileFilter.q || st !== 'all' ? 'No profiles match.' : 'No profiles yet.';
+
         get(q).then(guard(function (rows) {
-          rows = visible(rows, 'id');
-          if (profileFilter.blocked) rows = rows.filter(function (r) { return r.blocked; });
-          fill(body, table(['Name', 'Email', 'Status', 'Resumes', 'First seen', 'Last seen'], rows.map(function (r) {
-            var n = r.generations && r.generations[0] ? r.generations[0].count : 0;
-            return [link('#/p/' + r.id, nameOf(r.full_name)), r.email || '', status(r.blocked), String(n), when(r.first_seen),
-              h('span', null, when(r.last_seen), isActive(r.last_seen) ? badge('Active', 'live') : null)];
-          }), profileFilter.q || profileFilter.blocked ? 'No profiles match.' : 'No profiles yet.'));
+          // Apply changes still being saved, then filter and sort again on that basis.
+          rows = grouped ? rows.map(groupWithPending).filter(Boolean) : visible(rows, 'id');
+          if (st === 'blocked') rows = rows.filter(function (r) { return r.blocked; });
+          if (st === 'allowed') rows = rows.filter(function (r) { return !r.blocked; });
+          rows.sort(st === 'all' ? byStatusThenCreated : byCreated);
+          if (grouped) {
+            fill(body, table(['Name', 'Email', 'Status', 'Profiles', 'IPs', 'Resumes', 'Created', 'Last seen'], rows.map(function (g) {
+              return [link(groupLink(g), nameOf(g.full_name)), g.email || '', groupStatus(g), String(g.profiles), String(g.ips || 0),
+                String(g.resumes || 0), when(g.first_seen), h('span', null, when(g.last_seen), isActive(g.last_seen) ? badge('Active', 'live') : null)];
+            }), empty));
+          } else {
+            fill(body, table(['Name', 'Email', 'Status', 'Resumes', 'Created', 'Last seen'], rows.map(function (r) {
+              var n = r.generations && r.generations[0] ? r.generations[0].count : 0;
+              return [link('#/p/' + r.id, nameOf(r.full_name)), r.email || '', status(r.blocked), String(n), when(r.first_seen),
+                h('span', null, when(r.last_seen), isActive(r.last_seen) ? badge('Active', 'live') : null)];
+            }), empty));
+          }
         }), guard(function (e) { fill(body, errorBox(e)); }));
       };
       search.addEventListener('input', function () {
         clearTimeout(t);
         t = setTimeout(function () { profileFilter.q = search.value.trim(); load(); }, 300);
       });
-      onlyBlocked.addEventListener('change', function () { profileFilter.blocked = onlyBlocked.checked; load(); });
+      setLabels();
       fill(slot, h('section', null,
         h('div', { class: 'head' }, h('h1', { text: 'Profiles' })),
-        h('div', { class: 'tools' }, search, h('label', { class: 'check', for: 'only-blocked' }, onlyBlocked, ' Blocked only')),
+        h('div', { class: 'tools' }, search,
+          segmented('Show profiles', STATUS_FILTERS, function () { return profileFilter.status; }, function (v) { profileFilter.status = v; load(); }),
+          segmented('Group profiles', MODES, function () { return profileFilter.mode; }, function (v) { profileFilter.mode = v; setLabels(); load(); })),
+        hint,
         body));
       load();
     });
@@ -463,9 +551,16 @@
         get('profile_names?profile_id=' + eq + '&select=full_name,seen_at&order=seen_at.asc'),
         get('sessions?profile_id=' + eq + '&select=id,ip,user_agent,started_at,last_seen&order=last_seen.desc&limit=200'),
         get('generations?profile_id=' + eq + '&select=id,created_at,generated_at,company,role,profile_blocked&order=created_at.desc&limit=500')
-      ]).then(guard(function (r) {
+      ]).then(function (r) {
+        // The other profiles with the same full name and email: the same person.
+        var key = r[0] && r[0][0] && r[0][0].identity_key;
+        if (!key) return r.concat([[]]);
+        return get('profiles?identity_key=eq.' + encodeURIComponent(key) + '&id=neq.' + encodeURIComponent(id) + '&select=id&limit=500')
+          .then(function (g) { return r.concat([g]); });
+      }).then(guard(function (r) {
         var base = r[0] && r[0][0];
         if (!base || pendingDelete.p[id]) { notFound(slot, 'Profile', '#/profiles', '← Profiles'); return; }
+        var others = r[4].map(function (x) { return x.id; }).filter(function (x) { return !pendingDelete.p[x]; });
         var names = r[1], sessions = r[2];
         var gens = r[3].filter(function (g) { return !pendingDelete.g[g.id]; });
         var linkedSlot = h('div', null, loading());
@@ -483,8 +578,11 @@
               h('dt', { text: 'Profile id' }), h('dd', { class: 'mono', text: p.id }),
               h('dt', { text: 'First seen' }), h('dd', { text: fmtTime(p.first_seen) }),
               h('dt', { text: 'Last seen' }), h('dd', null, fmtTime(p.last_seen) + ' (', when(p.last_seen), ')'),
-              p.blocked ? [h('dt', { text: 'Blocked' }), h('dd', { text: fmtTime(p.blocked_at) + (p.block_reason ? ' - ' + p.block_reason : '') })] : null),
-            blockPanel(p, reason, function (flag) { setBlock(base, flag, reason.value.trim(), drawTop); })
+              p.blocked ? [h('dt', { text: 'Blocked' }), h('dd', { text: fmtTime(p.blocked_at) + (p.block_reason ? ' - ' + p.block_reason : '') })] : null,
+              others.length ? [h('dt', { text: 'Same person' }), h('dd', null,
+                others.length + ' other profile' + (others.length === 1 ? '' : 's') + ' with this full name and email - ',
+                link('#/group/' + encodeURIComponent(base.identity_key), 'view the group'))] : null),
+            blockPanel(p, reason, function (flag) { setBlock(base, flag, reason.value.trim(), drawTop, others); }, others.length + 1)
           ]);
         };
         drawTop();
@@ -524,6 +622,100 @@
           })));
 
         loadLinked(base, sessions, linkedSlot, guard);
+      }), guard(function (e) { fill(slot, errorBox(e)); }));
+    });
+  }
+
+  /* ----------------------------------------------------------- group --- */
+  /* One person: every profile with the same full name and email. Shows each
+     profile (browser), every IP address they used, and all their resumes;
+     block / unblock applies to all of them. */
+  function renderGroup(key) {
+    view('#/profiles', function (slot, guard) {
+      var g = null;
+      get('profile_groups?group_key=eq.' + encodeURIComponent(key) + '&select=*').then(function (rows) {
+        g = rows && rows[0];
+        var ids = g ? (g.ids || []).filter(function (x) { return !pendingDelete.p[x]; }) : [];
+        if (!ids.length) return null;
+        var inIds = encodeURIComponent('in.(' + ids.join(',') + ')');
+        return Promise.all([
+          get('profiles?id=' + inIds + '&select=id,full_name,device_id,first_seen,last_seen,blocked,block_reason,blocked_at,generations(count)&order=first_seen.asc'),
+          get('sessions?profile_id=' + inIds + '&select=profile_id,ip,user_agent,started_at,last_seen&order=last_seen.desc&limit=1000'),
+          get('generations?profile_id=' + inIds + '&select=id,created_at,generated_at,company,role,profile_blocked,profile_id&order=created_at.desc&limit=500')
+        ]);
+      }).then(guard(function (r) {
+        var members = r ? r[0].filter(function (m) { return !pendingDelete.p[m.id]; }) : [];
+        if (!members.length) { notFound(slot, 'Person', '#/profiles', '← Profiles'); return; }
+        var sessions = r[1];
+        var gens = r[2].filter(function (x) { return !pendingDelete.g[x.id]; });
+
+        var number = {};   // profile id -> "Profile 1", "Profile 2"... in creation order
+        members.forEach(function (m, i) { number[m.id] = 'Profile ' + (i + 1); });
+        var memberLink = function (pid) { return link('#/p/' + pid, number[pid] || 'Profile'); };
+        var base = members[0], others = members.slice(1);
+        var otherIds = others.map(function (m) { return m.id; });
+
+        // IP addresses across all of this person's profiles.
+        var byIp = {};
+        sessions.forEach(function (s) {
+          var k = s.ip || '(unknown)';
+          var e = byIp[k] || (byIp[k] = { ip: k, browsers: {}, profiles: {}, first: s.started_at, last: s.last_seen });
+          var b = browser(s.user_agent);
+          if (b) e.browsers[b] = 1;
+          e.profiles[s.profile_id] = 1;
+          if (s.started_at < e.first) e.first = s.started_at;
+          if (s.last_seen > e.last) e.last = s.last_seen;
+        });
+        var ips = Object.keys(byIp).map(function (k) { return byIp[k]; })
+          .sort(function (a, b) { return String(b.last).localeCompare(String(a.last)); });
+
+        /* The parts a block changes: heading, facts, block panel, profile list. */
+        var top = h('div'), listSlot = h('div');
+        var reason = h('input', { type: 'text', maxlength: '500', placeholder: 'Reason (only you see this)', 'aria-label': 'Block reason' });
+        var draw = function () {
+          var shown = members.map(function (m) { return withPending(m, 'id'); });
+          var all = shown.every(function (m) { return m.blocked; }), any = shown.some(function (m) { return m.blocked; });
+          var first = shown.reduce(function (a, m) { return !a || m.first_seen < a ? m.first_seen : a; }, '');
+          var last = shown.reduce(function (a, m) { return !a || m.last_seen > a ? m.last_seen : a; }, '');
+          top.textContent = '';
+          append(top, [
+            h('div', { class: 'head' }, h('h1', { text: nameOf(g.full_name) }), any && !all ? badge('Partly blocked', 'bad') : status(all)),
+            h('dl', { class: 'facts' },
+              h('dt', { text: 'Email' }), h('dd', { text: g.email || '' }),
+              h('dt', { text: 'Profiles' }), h('dd', { text: shown.length + ' (one per browser)' }),
+              h('dt', { text: 'IP addresses' }), h('dd', { text: String(ips.filter(function (e) { return e.ip !== '(unknown)'; }).length) }),
+              h('dt', { text: 'Resumes' }), h('dd', { text: String(gens.length) }),
+              h('dt', { text: 'Created' }), h('dd', { text: fmtTime(first) }),
+              h('dt', { text: 'Last seen' }), h('dd', null, fmtTime(last) + ' (', when(last), ')')),
+            blockPanel({ id: base.id, blocked: all }, reason, function (flag) {
+              setBlock(base, flag, reason.value.trim(), draw, otherIds, others);
+            }, shown.length)
+          ]);
+          fill(listSlot, table(['Profile', 'Status', 'Resumes', 'Created', 'Last seen'], shown.map(function (m) {
+            var n = m.generations && m.generations[0] ? m.generations[0].count : 0;
+            return [memberLink(m.id), status(m.blocked), String(n), fmtTime(m.first_seen),
+              h('span', null, when(m.last_seen), isActive(m.last_seen) ? badge('Active', 'live') : null)];
+          })));
+        };
+        draw();
+
+        fill(slot, h('section', null,
+          link('#/profiles', '← Profiles'),
+          top,
+          h('h2', { text: 'Profiles (' + members.length + ')' }),
+          h('p', { class: 'muted', text: 'Each profile is one browser. Open one for its full details, name history and sessions.' }),
+          listSlot,
+          h('h2', { text: 'IP addresses (' + ips.length + ')' }),
+          table(['IP address', 'Browsers', 'Used by', 'First seen', 'Last seen'], ips.map(function (e) {
+            return [e.ip, Object.keys(e.browsers).join(', '),
+              Object.keys(e.profiles).map(function (pid) { return number[pid] || 'Profile'; }).join(', '),
+              fmtTime(e.first), h('span', null, when(e.last), isActive(e.last) ? badge('Active', 'live') : null)];
+          }), 'No sessions.'),
+          h('h2', { text: 'Generated resumes (' + gens.length + ')' }),
+          table(['Time', 'Company', 'Role', 'Profile', ''], gens.map(function (x) {
+            return [link('#/g/' + x.id, fmtTime(madeAt(x))), x.company || '', x.role || '', memberLink(x.profile_id),
+              x.profile_blocked ? badge('While blocked', 'bad') : ''];
+          }), 'No resumes generated.')));
       }), guard(function (e) { fill(slot, errorBox(e)); }));
     });
   }
@@ -587,42 +779,55 @@
      once; `base` (the row as loaded) is updated when the server confirms, or
      the change is undone if it refuses. */
   var blockInFlight = {};
-  function setBlock(base, flag, reason, redraw) {
+  /* groupIds: the other profiles with the same full name and email. The server
+     blocks the whole group (rt_set_block); the screen shows that at once.
+     groupRows: loaded rows for those profiles, updated when it is confirmed. */
+  function setBlock(base, flag, reason, redraw, groupIds, groupRows) {
     var id = base.id;
     if (blockInFlight[id]) return;
+    var ids = [id];
+    (groupIds || []).forEach(function (x) { if (ids.indexOf(x) === -1) ids.push(x); });
     var change = flag
       ? { blocked: true, block_reason: reason || null, blocked_at: new Date().toISOString() }
       : { blocked: false, block_reason: null, blocked_at: null };
-    pendingBlock[id] = change;
-    blockInFlight[id] = true;
+    ids.forEach(function (x) { pendingBlock[x] = change; blockInFlight[x] = true; });
     redraw();
     var finish = function () {
-      delete blockInFlight[id];
-      if (pendingBlock[id] === change) delete pendingBlock[id];
+      ids.forEach(function (x) { delete blockInFlight[x]; if (pendingBlock[x] === change) delete pendingBlock[x]; });
       redraw();
     };
+    var what = ids.length > 1 ? ids.length + ' profiles with this name and email' : 'Profile';
     background(function () { return rpc('rt_set_block', { p_profile_id: id, p_blocked: flag, p_reason: flag ? (reason || null) : null }); },
-      flag ? 'Profile blocked' : 'Profile unblocked',
-      flag ? 'Could not block the profile' : 'Could not unblock the profile',
+      what + (flag ? ' blocked' : ' unblocked'),
+      flag ? 'Could not block' : 'Could not unblock',
       finish,
-      function () { for (var k in change) base[k] = change[k]; finish(); });
+      function () {
+        [base].concat(groupRows || []).forEach(function (row) { for (var k in change) row[k] = change[k]; });
+        finish();
+      });
   }
 
-  function blockPanel(p, reason, onChange) {
+  /* size: how many profiles share this full name and email (1 = just this one). */
+  function blockPanel(p, reason, onChange, size) {
     var box = h('div', { class: 'panel' });
     var saving = !!blockInFlight[p.id];
+    var group = size > 1;
     if (p.blocked) {
       append(box, [
-        h('p', { text: 'This profile cannot open the Preview tab. Its other activity is still recorded.' }),
+        h('p', { text: group
+          ? 'All ' + size + ' profiles with this full name and email are blocked: they cannot open the Preview tab, and a new profile with the same name and email is blocked as soon as it is saved. Their other activity is still recorded.'
+          : 'This profile cannot open the Preview tab, and a new profile with the same full name and email is blocked as soon as it is saved. Its other activity is still recorded.' }),
         h('div', { class: 'tools' },
-          h('button', { type: 'button', text: 'Unblock profile', disabled: saving, onclick: function () { onChange(false); } }),
+          h('button', { type: 'button', text: group ? 'Unblock all ' + size : 'Unblock profile', disabled: saving, onclick: function () { onChange(false); } }),
           saving ? h('span', { class: 'muted', text: 'Saving…' }) : null)
       ]);
     } else {
       append(box, [
-        h('p', { text: 'Blocking hides the Preview tab for this profile within a minute, on every browser it is used in. Other profiles are not affected.' }),
+        h('p', { text: group
+          ? 'Blocking hides the Preview tab for all ' + size + ' profiles with this full name and email within a minute, on every browser and IP address, and for any new profile that uses the same name and email. Other people are not affected.'
+          : 'Blocking hides the Preview tab for this profile within a minute, on every browser it is used in, and for any new profile that uses the same full name and email. Other people are not affected.' }),
         h('div', { class: 'tools' }, reason,
-          h('button', { type: 'button', class: 'danger', text: 'Block profile', disabled: saving, onclick: function () { onChange(true); } }),
+          h('button', { type: 'button', class: 'danger', text: group ? 'Block all ' + size : 'Block profile', disabled: saving, onclick: function () { onChange(true); } }),
           saving ? h('span', { class: 'muted', text: 'Saving…' }) : null)
       ]);
     }
@@ -722,6 +927,11 @@
     var m;
     if ((m = hash.match(/^#\/p\/(.+)$/)) && UUID.test(m[1])) renderProfile(m[1]);
     else if ((m = hash.match(/^#\/g\/(\d+)$/))) renderGeneration(m[1]);
+    else if ((m = hash.match(/^#\/group\/(.+)$/))) {
+      var key = null;
+      try { key = decodeURIComponent(m[1]); } catch (e) { /* malformed address */ }
+      if (key) renderGroup(key); else location.hash = '#/profiles';
+    }
     else if (hash === '#/profiles') renderProfiles();
     else if (hash === '#/generations') renderGenerations();
     else if (hash === '#/active') renderActive();
