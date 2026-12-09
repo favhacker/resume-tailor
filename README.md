@@ -72,13 +72,15 @@ so it survives renames and export/import) and calls two Supabase functions:
 - `rt_heartbeat` when a tab opens and about once a minute while it stays open.
   The server records the IP address and browser, keeps the full-name history,
   and answers whether the profile is blocked.
-- `rt_log_generation` after each generated resume: company, role and the AI's
-  JSON response.
+- `rt_log_generations` after each generated resume: company, role and the AI's
+  JSON response. It takes a list, so resumes made while offline are stored in
+  the browser and all go up together in one request once it is back online.
+  (A database without it gets one `rt_log_generation` call per resume.)
 
 All of it runs in the background: the app never waits on the database. A
 generated resume is written to an outbox in localStorage first and sent from
 there, so it survives a closed tab or being offline, and carries a key so a
-resend is stored once. In the admin console, block / unblock / delete update
+resend is stored once. Nothing is attempted while the browser is offline. In the admin console, block / unblock / delete update
 the screen at once and are undone with a notice if the server refuses.
 
 The visitor's key cannot read any table. Everything else is behind the admin

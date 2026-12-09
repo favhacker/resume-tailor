@@ -100,6 +100,8 @@ window.RT_TRACKER_CONFIG = {
  *     sent from there, so it survives a closed tab, a reload or being offline,
  *     and goes out on the next heartbeat or the next visit. Each record carries
  *     its own key, so a resend after a lost response is not stored twice.
+ *   - Offline, nothing is attempted. Once the browser is back online, every
+ *     stored resume goes up together in a single request (rt_log_generations).
  *   - Small requests use keepalive, so they still complete when the tab closes.
  *   - Tabs share the outbox and take turns sending it (Web Locks), so two open
  *     tabs do not send the same record at the same time.
@@ -131,7 +133,9 @@ window.RT_TRACKER_CONFIG = {
   var MAX_PROFILE = 250000;  // the server refuses anything over 300,000 chars
   var LOCK_NAME = 'resume-tailor:outbox';
   var LOG_PREFIX = '[resume-tailor]';
-  var MAX_OUTBOX = 20;
+  var MAX_OUTBOX = 50;        // what one batch request may carry
+  var BATCH_MAX_ITEMS = 50;   // the server refuses more in one request
+  var BATCH_MAX_CHARS = 1500000;   // split a bigger backlog into several requests
   var MAX_ATTEMPTS = 6;      // server-side failures; being offline does not count
   var MAX_RAW = 900000;      // the server refuses anything over 1,000,000 chars
   var KEEPALIVE_MAX = 60000; // browsers cap keepalive bodies at 64 KB
@@ -638,29 +642,140 @@ window.RT_TRACKER_CONFIG = {
     });
   }
 
+  /* ---- batches ----
+     Everything waiting goes up in ONE request (rt_log_generations): a browser
+     that was offline for a while sends all its stored resumes together once it
+     is back, rather than one request each. Only a very large backlog is split,
+     to keep each request a sensible size. A database whose setup.sql predates
+     rt_log_generations gets one request per record, as before. */
+
+  var batchMissing = false;   // this database has no rt_log_generations
+
+  function batchRecord(item) {
+    var b = item.body;
+    return {
+      profile_id: b.p_profile_id,
+      session_id: b.p_session_id,
+      company: b.p_company,
+      role: b.p_role,
+      resume: b.p_resume,
+      client_key: validId(b.p_client_key) ? b.p_client_key : item.key,
+      generated_at: b.p_generated_at || item.at || null
+    };
+  }
+
+  /* Splits [item, inStore] pairs into request-sized groups. */
+  function chunks(list) {
+    var out = [], cur = [], size = 0;
+    list.forEach(function (pair) {
+      var n = JSON.stringify(pair[0].body).length;
+      if (cur.length && (cur.length >= BATCH_MAX_ITEMS || size + n > BATCH_MAX_CHARS)) { out.push(cur); cur = []; size = 0; }
+      cur.push(pair);
+      size += n;
+    });
+    if (cur.length) out.push(cur);
+    return out;
+  }
+
+  /* One request for a group. Resolves to one outcome per pair, in order:
+     'sent' | 'drop' | 'retry' | 'wait' | 'offline', or null for "send these one by one". */
+  function deliverBatch(group) {
+    return rpc('rt_log_generations', { p_items: group.map(function (pair) { return batchRecord(pair[0]); }) })
+      .then(function (r) {
+        var byKey = {};
+        ((r && r.results) || []).forEach(function (x) { if (x && x.key) byKey[x.key] = x; });
+        var saved = 0;
+        var outcomes = group.map(function (pair) {
+          var x = byKey[batchRecord(pair[0]).client_key];
+          if (!x) return 'retry';
+          if (x.status === 'saved' || x.status === 'duplicate') {
+            if (x.status === 'saved') saved++;
+            setBlocked(pair[0].body.p_profile_id, !!x.blocked);
+            markVerified(pair[0].body.p_profile_id);
+            return 'sent';
+          }
+          if (x.status === 'retry') return 'retry';
+          if (x.status === 'later') return 'wait';   // rate limited: keep, without using up attempts
+          log('generation refused: ' + (x.error || x.status));
+          return 'drop';
+        });
+        log(group.length + ' generation(s) sent in one request, ' + saved + ' newly saved');
+        return outcomes;
+      }, function (e) {
+        if (e.missing) { batchMissing = true; log('database lacks rt_log_generations; sending one by one'); return null; }
+        if (e.offline) return group.map(function () { return 'offline'; });
+        if (e.retry) return group.map(function () { return 'retry'; });
+        log('batch refused (' + e.message + '); sending one by one');
+        return null;
+      });
+  }
+
+  /* One request per record: the fallback. Stops at the first 'offline'. */
+  function deliverEach(group) {
+    var outcomes = [], offline = false;
+    return group.reduce(function (chain, pair) {
+      return chain.then(function () {
+        if (offline) { outcomes.push('offline'); return; }
+        return deliver(pair[0]).then(function (res) {
+          if (res === 'offline') offline = true;
+          outcomes.push(res);
+        });
+      });
+    }, Promise.resolve()).then(function () { return outcomes; });
+  }
+
+  function deliverGroup(group) {
+    if (batchMissing) return deliverEach(group);
+    return deliverBatch(group).then(function (outcomes) { return outcomes || deliverEach(group); });
+  }
+
+  function browserOffline() {
+    try { return typeof navigator !== 'undefined' && navigator.onLine === false; } catch (e) { return false; }
+  }
+
   function drain() {
     var list = readOutbox().map(function (it) { return [it, true]; })
       .concat(memoryOutbox.splice(0).map(function (it) { return [it, false]; }));
     var keepMemory = [], offline = false;
-    return list.reduce(function (chain, pair) {
-      return chain.then(function () {
-        var item = pair[0], inStore = pair[1];
-        if (offline) { if (!inStore) keepMemory.push(item); return; }
-        return deliver(item).then(function (res) {
-          if (res === 'offline') { offline = true; if (!inStore) keepMemory.push(item); return; }
-          if (res === 'retry') {
-            item.attempts = (item.attempts || 0) + 1;
-            if (item.attempts < MAX_ATTEMPTS) {
-              if (inStore) replaceStored(item.key, item); else keepMemory.push(item);
-              return;
-            }
-            log('generation dropped after ' + item.attempts + ' attempts');
-          }
-          if (inStore) replaceStored(item.key, null);
+
+    /* What happened to one record: keep it, count an attempt, or let it go. */
+    function settle(pair, res) {
+      var item = pair[0], inStore = pair[1];
+      if (res === 'offline' || res === 'wait') { if (!inStore) keepMemory.push(item); return; }
+      if (res === 'retry') {
+        item.attempts = (item.attempts || 0) + 1;
+        if (item.attempts < MAX_ATTEMPTS) {
+          if (inStore) replaceStored(item.key, item); else keepMemory.push(item);
+          return;
+        }
+        log('generation dropped after ' + item.attempts + ' attempts');
+      }
+      if (inStore) replaceStored(item.key, null);
+    }
+
+    var finish = function () { memoryOutbox = keepMemory.concat(memoryOutbox); };
+    // Offline: everything stays where it is until the 'online' event.
+    if (!list.length || browserOffline()) { list.forEach(function (pair) { settle(pair, 'offline'); }); finish(); return Promise.resolve(); }
+
+    // The server only takes records for a profile it has seen this session.
+    var needsBeat = list.some(function (pair) { return pair[0].body.p_profile_id === profile.id; });
+    return (needsBeat ? ensureProfile(profile.id) : Promise.resolve()).then(function () {
+      return chunks(list).reduce(function (chain, group) {
+        return chain.then(function () {
+          if (offline) { group.forEach(function (pair) { settle(pair, 'offline'); }); return; }
+          return deliverGroup(group).then(function (outcomes) {
+            group.forEach(function (pair, i) {
+              if (outcomes[i] === 'offline') offline = true;
+              settle(pair, outcomes[i]);
+            });
+          });
         });
-      });
-    }, Promise.resolve()).then(function () {
-      memoryOutbox = keepMemory.concat(memoryOutbox);
+      }, Promise.resolve());
+    }).then(finish, function (e) {
+      // Nothing was settled past the failure: keep what was in memory.
+      warn(e);
+      list.forEach(function (pair) { if (!pair[1] && keepMemory.indexOf(pair[0]) === -1) keepMemory.push(pair[0]); });
+      finish();
     });
   }
 
