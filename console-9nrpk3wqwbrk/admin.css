@@ -131,6 +131,7 @@ select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .chip:hover { border-color: var(--live); }
 .flags { display: inline-flex; gap: .3rem; flex-wrap: wrap; }
 .badge.inline { margin-left: .4rem; }
+.see-all { margin: .6rem 0 0; font-weight: 600; }
 button.ghost.danger-text { color: var(--bad); }
 
 /* ---- login */
